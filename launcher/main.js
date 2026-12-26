@@ -346,7 +346,15 @@ async function boot() {
  */
 async function createAdmin() {
   const { username, fullName, password } = config.admin
-  await runAppScript('db/create-admin.js', ['--username', username, '--name', fullName, '--password', password])
+  try {
+    await runAppScript('db/create-admin.js', ['--username', username, '--name', fullName, '--password', password])
+  } catch (error) {
+    // A first run that died after the account was made would otherwise be stuck
+    // for ever: the account exists, so creating it again refuses. Keep it and
+    // carry on; the password is the one written in the config file.
+    if (!String(error.message).includes('already exists')) throw error
+    log.warn(`the admin account ${username} already existed; kept it as it is`)
+  }
   await sql({
     root: ROOT,
     port: config.database.port,
@@ -496,7 +504,19 @@ async function main() {
       }
     },
     onStop: (reason) => shutdown(reason),
-    onRestart: () => restartApi(),
+    // A restart from a running program only needs the API back. From an error it
+    // means "try the whole thing again": PostgreSQL, the migrations, the API.
+    onRestart: async () => {
+      if (state.mode === 'error') {
+        try {
+          await boot()
+        } catch (error) {
+          fail(error.message)
+        }
+        return
+      }
+      await restartApi()
+    },
     log,
   })
   await new Promise((resolve, reject) => {

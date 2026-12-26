@@ -122,7 +122,7 @@ step('assembling release/Islamiya1', () => {
         builtAt: new Date().toISOString(),
         app: { version: appPackage.version, commit: appBuild.commit, uncommittedChanges: appBuild.uncommittedChanges },
         packaging: JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).version,
-        node: readFileSync(join(ROOT, 'vendor', 'node.exe')).length,
+        nodeExeBytes: readFileSync(join(ROOT, 'vendor', 'node.exe')).length,
         postgres: '17 (portable binaries from postgresql.org)',
       },
       null,
