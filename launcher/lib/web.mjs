@@ -86,7 +86,15 @@ function proxy(req, res, apiPort, log) {
 }
 
 function serveFile(req, res, webRoot, log) {
-  const path = decodeURIComponent((req.url ?? '/').split('?')[0])
+  let path
+  try {
+    path = decodeURIComponent((req.url ?? '/').split('?')[0])
+  } catch {
+    // A malformed %-escape is the caller's mistake, not a reason to crash.
+    res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' })
+    res.end('Bad request')
+    return
+  }
   // normalize + the prefix check below keep ".." from walking out of dist-web.
   const relative = normalize(path).replace(/^([/\\])+/, '')
   let file = join(webRoot, relative)

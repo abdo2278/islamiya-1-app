@@ -14,7 +14,7 @@
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { run, tailOf } from './proc.js'
+import { run, tailOf } from './proc.mjs'
 
 const EXT = process.platform === 'win32' ? '.exe' : ''
 

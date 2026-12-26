@@ -27,10 +27,10 @@ import { appendFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'no
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { controlPortPath, readConfig, writeConfig } from './lib/config.js'
-import { createControlServer } from './lib/control.js'
-import { makeLogger } from './lib/log.js'
-import { findFreePort, lanAddresses, waitForUrl } from './lib/net.js'
+import { controlPortPath, readConfig, writeConfig } from './lib/config.mjs'
+import { createControlServer } from './lib/control.mjs'
+import { makeLogger } from './lib/log.mjs'
+import { findFreePort, lanAddresses, waitForUrl } from './lib/net.mjs'
 import {
   binariesPresent,
   connectionString,
@@ -40,9 +40,9 @@ import {
   sql,
   startCluster,
   stopCluster,
-} from './lib/postgres.js'
-import { run, tailOf } from './lib/proc.js'
-import { createWebServer } from './lib/web.js'
+} from './lib/postgres.mjs'
+import { run, tailOf } from './lib/proc.mjs'
+import { createWebServer } from './lib/web.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const PATHS = {

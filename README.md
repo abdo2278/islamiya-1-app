@@ -61,7 +61,7 @@ Islamiya1\
   Stop-Islamiya1.vbs         stop the API, then PostgreSQL with -m fast
   START-HERE.html            the Arabic guide, opens in the browser
   app\                       built server (dist) + web (dist-web) + prod modules
-  launcher\                  main.js, lib\, pages\ (setup and status pages)
+  launcher\                  main.mjs, lib\, pages\ (setup and status pages)
   runtime\node.exe           Node 22, so the PC installs nothing
   pgsql\                     PostgreSQL 17 binaries
   tools\                     Add-Autostart.vbs, Remove-Autostart.vbs, Client-Shortcut.vbs

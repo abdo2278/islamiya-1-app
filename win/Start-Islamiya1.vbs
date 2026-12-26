@@ -1,7 +1,7 @@
 ' Islamiya 1 - start.
 '
 ' Double-clicking this file starts the program with no window at all: wscript
-' runs it, and it runs the launcher (runtime\node.exe launcher\main.js) hidden.
+' runs it, and it runs the launcher (runtime\node.exe launcher\main.mjs) hidden.
 ' Nothing is installed and no administrator rights are used.
 '
 ' The Windows Startup entry created at first run points at this same file with
@@ -17,7 +17,7 @@ Set shell = CreateObject("WScript.Shell")
 
 root = fso.GetParentFolderName(WScript.ScriptFullName)
 node = root & "\runtime\node.exe"
-launcher = root & "\launcher\main.js"
+launcher = root & "\launcher\main.mjs"
 extra = ""
 
 If WScript.Arguments.Named.Exists("quiet") Then extra = " --quiet"
@@ -30,7 +30,7 @@ If Not fso.FileExists(node) Then
 End If
 
 If Not fso.FileExists(launcher) Then
-  MsgBox "launcher\main.js is missing." & vbCrLf & vbCrLf & _
+  MsgBox "launcher\main.mjs is missing." & vbCrLf & vbCrLf & _
          "The folder was copied or unzipped incompletely. Unpack the release zip again into a folder of its own.", _
          16, "Islamiya 1"
   WScript.Quit 1

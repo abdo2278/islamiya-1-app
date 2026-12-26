@@ -21,9 +21,9 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { createControlServer } from '../launcher/lib/control.js'
-import { createWebServer } from '../launcher/lib/web.js'
-import { findFreePort, isPortFree, lanAddresses } from '../launcher/lib/net.js'
+import { createControlServer } from '../launcher/lib/control.mjs'
+import { createWebServer } from '../launcher/lib/web.mjs'
+import { findFreePort, isPortFree, lanAddresses } from '../launcher/lib/net.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const quiet = { info() {}, warn() {}, error() {}, tail: () => '', file: 'log' }
