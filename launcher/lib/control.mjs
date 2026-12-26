@@ -75,7 +75,9 @@ export function createControlServer({ getState, onSetup, onStop, onRestart, log 
 
       if (req.method === 'POST' && (url.pathname === '/stop' || url.pathname === '/restart')) {
         if (!sameOrigin(req)) return sendJson(res, 403, { error: 'forbidden' })
-        if (state.mode === 'setup') return sendJson(res, 409, { error: 'البرنامج لسه بيتظبط.' })
+        // Stop works in every state, including the setup page and a start that
+        // went wrong: the shortcut must never be a button that does nothing.
+        if (state.mode === 'stopping') return sendJson(res, 409, { error: 'البرنامج بيقف بالفعل.' })
         if (url.pathname === '/stop') {
           sendJson(res, 200, { ok: true })
           setTimeout(() => onStop('status page'), 200)

@@ -168,11 +168,14 @@ function chromeBinary() {
 
 function openBrowser(url) {
   if (url === '') return
-  if (process.platform === 'win32') {
-    spawn('cmd', ['/c', 'start', '', url], { windowsHide: true, detached: true, stdio: 'ignore' }).unref()
-  } else {
-    spawn('xdg-open', [url], { detached: true, stdio: 'ignore' }).unref()
-  }
+  const child =
+    process.platform === 'win32'
+      ? spawn('cmd', ['/c', 'start', '', url], { windowsHide: true, detached: true, stdio: 'ignore' })
+      : spawn('xdg-open', [url], { detached: true, stdio: 'ignore' })
+  // A machine where the opener is missing (a bare server, a stripped Windows)
+  // must not take the launcher down: the address is in the log either way.
+  child.on('error', () => log.warn(`could not open a browser for ${url}`))
+  child.unref()
 }
 
 function controlUrl() {
