@@ -47,8 +47,28 @@ npm run fetch:postgres                  # PostgreSQL 17 portable binaries (~390 
 npm run make:release                    # release\Islamiya1\ + the zip
 ```
 
-`npm run fetch:postgres -- --from F:\pgsql` copies the portable PostgreSQL 17
-already on the machine instead of downloading it again.
+`npm run fetch:postgres -- --from F:\pgsql` copies the portable PostgreSQL
+already on the machine instead of downloading it again. That path is gated: the
+binaries must answer `--version` with major 17, and they are recorded as
+unpinned, so `make-release` refuses them unless you pass
+`--allow-unpinned-postgres`.
+
+### Pins
+
+Three hashes are pinned in the scripts and checked on every run, not only on the
+first download:
+
+| file | pin | source |
+|---|---|---|
+| `node-v22.24.0-win-x64.zip` | `4263b6f7…e3366` | nodejs.org `SHASUMS256.txt` |
+| `node.exe` inside it | `f691be79…ca825` | extracted from that zip |
+| `postgresql-17.12-1-windows-x64-binaries.zip` | `a2cd8a77…e4a04c` | the `.sha256` EDB publishes beside it |
+
+A `vendor/node.exe` that does not match is refused with both hashes printed.
+`fetch-postgres` writes `vendor/pgsql/PGSQL-SOURCE.json` (source, version, hashes
+of the shipped binaries); `make-release` re-checks every one of them before it
+copies and again after, and puts the pins into `RELEASE.json` as `pins`, so a
+shipped binary can be traced to the published artefact rather than to a folder.
 
 `npm run check` is the smoke test for the launcher's own two servers; it runs on
 any platform and needs no database.

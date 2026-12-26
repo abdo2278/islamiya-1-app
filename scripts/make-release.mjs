@@ -33,6 +33,7 @@ const zip = !process.argv.includes('--no-zip')
 const skipInstall = process.argv.includes('--skip-install')
 const allowDirty = process.argv.includes('--allow-dirty')
 const allowUnknown = process.argv.includes('--allow-unknown')
+const allowUnpinnedPostgres = process.argv.includes('--allow-unpinned-postgres')
 
 const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm'
 
@@ -53,6 +54,17 @@ function packagingState() {
   } catch {
     return { commit: null, branch: null, dirty: null }
   }
+}
+
+function sha256File(path) {
+  return createHash('sha256').update(readFileSync(path)).digest('hex')
+}
+
+function refuse(what, expected, actual) {
+  console.error(`${what} is not the pinned file.`)
+  console.error(`  expected sha256 ${expected}`)
+  console.error(`  actual   sha256 ${actual}`)
+  process.exit(1)
 }
 
 function requireFile(path, hint) {
@@ -84,7 +96,12 @@ step('the PostgreSQL binaries', () => {
   if (!existsSync(join(ROOT, 'vendor', 'pgsql', 'bin')) || all) {
     execFileSync(process.execPath, [join(ROOT, 'scripts', 'fetch-postgres.mjs')], { stdio: 'inherit' })
   }
-  requireFile(join(ROOT, 'vendor', 'pgsql', 'bin', 'pg_ctl.exe'), 'Run `npm run fetch:postgres`.')
+  const pgCtl = ['pg_ctl.exe', 'pg_ctl'].map((name) => join(ROOT, 'vendor', 'pgsql', 'bin', name)).find((file) => existsSync(file))
+  if (pgCtl === undefined) {
+    console.error('missing: vendor/pgsql/bin/pg_ctl')
+    console.error('Run `npm run fetch:postgres`.')
+    process.exit(1)
+  }
 })
 
 step('the app tree is one identifiable commit', () => {
@@ -103,6 +120,38 @@ step('the app tree is one identifiable commit', () => {
     process.exit(1)
   }
   console.log(`app commit ${manifest.commit ?? 'unknown'}${manifest.uncommittedChanges ? ' (WITH UNCOMMITTED CHANGES)' : ''}`)
+})
+
+step('the binaries are the pinned ones', () => {
+  requireFile(join(ROOT, 'vendor', 'node.json'), 'Run `npm run fetch:node`.')
+  const node = JSON.parse(readFileSync(join(ROOT, 'vendor', 'node.json'), 'utf8'))
+  const nodeHash = sha256File(join(ROOT, 'vendor', 'node.exe'))
+  if (nodeHash !== node.exeSha256) refuse('vendor/node.exe', node.exeSha256, nodeHash)
+  console.log(`node ${node.version}: sha256 matches the pin`)
+
+  requireFile(join(ROOT, 'vendor', 'pgsql', 'PGSQL-SOURCE.json'), 'Run `npm run fetch:postgres`.')
+  const pgsql = JSON.parse(readFileSync(join(ROOT, 'vendor', 'pgsql', 'PGSQL-SOURCE.json'), 'utf8'))
+  for (const [relative, expected] of Object.entries(pgsql.binaries ?? {})) {
+    const file = join(ROOT, 'vendor', 'pgsql', relative)
+    if (!existsSync(file)) {
+      console.error(`the PostgreSQL record names ${relative}, which is not there.`)
+      process.exit(1)
+    }
+    const actual = sha256File(file)
+    if (actual !== expected) refuse(`vendor/pgsql/${relative}`, expected, actual)
+  }
+  if (pgsql.pinned !== true) {
+    const note = `these PostgreSQL binaries were copied from ${pgsql.from}, not from the pinned zip`
+    if (!allowUnpinnedPostgres) {
+      console.error(`The PostgreSQL binaries are not pinned: ${note}.`)
+      console.error('Run `npm run fetch:postgres` without --from to get the published zip, or pass')
+      console.error('--allow-unpinned-postgres to ship these anyway (RELEASE.json will say so).')
+      process.exit(1)
+    }
+    console.warn(`shipping unpinned PostgreSQL: ${note}`)
+  } else {
+    console.log(`postgres ${pgsql.version}: from the pinned zip ${pgsql.zipSha256.slice(0, 12)}…`)
+  }
 })
 
 step("the app's production modules", () => {
@@ -152,6 +201,8 @@ step('assembling release/Islamiya1', () => {
   }
   copy(join(ROOT, 'docs', 'START-HERE.html'), 'START-HERE.html')
 
+  const nodeRecord = JSON.parse(readFileSync(join(ROOT, 'vendor', 'node.json'), 'utf8'))
+  const pgsqlRecord = JSON.parse(readFileSync(join(ROOT, 'vendor', 'pgsql', 'PGSQL-SOURCE.json'), 'utf8'))
   const appBuild = JSON.parse(readFileSync(join(ROOT, 'app', 'APP-BUILD.json'), 'utf8'))
   const appPackage = JSON.parse(readFileSync(join(ROOT, 'app', 'package.json'), 'utf8'))
   const packaging = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
@@ -192,7 +243,21 @@ step('assembling release/Islamiya1', () => {
     },
     packaging: { version: packaging.version, ...packagingState() },
     runtime: { node: nodeVersion ?? 'not checked (built on a non-Windows machine)', nodeExeBytes: readFileSync(join(ROOT, 'vendor', 'node.exe')).length },
-    postgres: '17 (portable binaries from postgresql.org)',
+    postgres: { version: pgsqlRecord.version, major: pgsqlRecord.major },
+    // The pins this release was built against, so a shipped binary can be traced
+    // to the published artefact it came from and not only to a folder.
+    pins: {
+      node: { version: nodeRecord.version, zipSha256: nodeRecord.zipSha256, exeSha256: nodeRecord.exeSha256 },
+      postgres: {
+        version: pgsqlRecord.version,
+        url: pgsqlRecord.url,
+        zipSha256: pgsqlRecord.zipSha256,
+        pinned: pgsqlRecord.pinned,
+        source: pgsqlRecord.source,
+        from: pgsqlRecord.from,
+        binaries: pgsqlRecord.binaries,
+      },
+    },
     checksums,
   }
   writeFileSync(join(TARGET, 'RELEASE.json'), JSON.stringify(release, null, 2) + '\n')
@@ -202,6 +267,19 @@ step('assembling release/Islamiya1', () => {
       .map(([file, hash]) => `${hash}  ${file}`)
       .join('\n') + '\n',
   )
+})
+
+step('what was copied is what was pinned', () => {
+  const node = JSON.parse(readFileSync(join(ROOT, 'vendor', 'node.json'), 'utf8'))
+  const shipped = sha256File(join(TARGET, 'runtime', 'node.exe'))
+  if (shipped !== node.exeSha256) refuse('runtime/node.exe in the release', node.exeSha256, shipped)
+
+  const pgsql = JSON.parse(readFileSync(join(ROOT, 'vendor', 'pgsql', 'PGSQL-SOURCE.json'), 'utf8'))
+  for (const [relative, expected] of Object.entries(pgsql.binaries ?? {})) {
+    const actual = sha256File(join(TARGET, 'pgsql', relative))
+    if (actual !== expected) refuse(`pgsql/${relative} in the release`, expected, actual)
+  }
+  console.log('the release binaries are the pinned ones')
 })
 
 // --------------------------------------------------------------------- the zip

@@ -6,64 +6,166 @@
  * rights. They are unpacked to `pgsql\` beside the launcher, and the launcher
  * creates its own cluster in `data\`.
  *
- *   node scripts/fetch-postgres.mjs                     (the URL pinned below)
- *   node scripts/fetch-postgres.mjs --from F:\pgsql     (copy an existing install)
+ *   node scripts/fetch-postgres.mjs
+ *   node scripts/fetch-postgres.mjs --from F:\pgsql
  *
- * `--from` is for a machine that already has portable PostgreSQL 17: it copies
- * the binaries it has instead of downloading 390 MB again. It copies `bin`,
- * `lib` and `share` only — never a `data` folder, which belongs to whichever
- * cluster it was.
+ * The zip's SHA-256 is pinned (EDB publishes it beside the file) and checked on
+ * every download, not just the first. `--from` copies the binaries of an
+ * existing portable install instead of downloading 390 MB again, but it has to
+ * prove two things: the binaries answer `--version` with major 17, and they are
+ * recorded with their own hashes so a release built from them says so.
+ *
+ * Either way the result is written to `vendor/pgsql/PGSQL-SOURCE.json`, and
+ * `make-release` refuses a folder that disagrees with that record.
  */
-import { cpSync, existsSync, rmSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { cpSync, existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { download, extractZip } from './lib/download.mjs'
+import { download, extractZip, sha256 } from './lib/download.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const VENDOR = join(ROOT, 'vendor')
 const TARGET = join(VENDOR, 'pgsql')
+const RECORD = join(TARGET, 'PGSQL-SOURCE.json')
+
+/** The pin: the release EDB publishes, and the hash published beside it. */
+const PINS = {
+  version: '17.12-1',
+  major: 17,
+  url: 'https://get.enterprisedb.com/postgresql/postgresql-17.12-1-windows-x64-binaries.zip',
+  zipSha256: 'a2cd8a774389347b70be7748ac4a37ef43cb6ee539c5fc3e85ae264b15e4a04c',
+}
+
+/** The files a release ships and a restore depends on. */
+const KEY_BINARIES = ['postgres', 'initdb', 'pg_ctl', 'psql', 'pg_dump']
+
+const EXT = process.platform === 'win32' ? '.exe' : ''
 
 function arg(name, fallback) {
   const index = process.argv.indexOf(`--${name}`)
   return index === -1 ? fallback : process.argv[index + 1]
 }
 
-// 17 is not a preference: the backup job refuses to run when pg_dump's major
-// version differs from the server's, and the app is written against 17.
-const URL = arg(
-  'url',
-  'https://get.enterprisedb.com/postgresql/postgresql-17.12-1-windows-x64-binaries.zip',
-)
-
 const from = arg('from', null)
 
-function hasBinaries(dir) {
-  return existsSync(join(dir, 'bin', 'initdb.exe')) && existsSync(join(dir, 'bin', 'pg_ctl.exe'))
+function refuse(what, expected, actual) {
+  console.error(`${what} does not match its pin.`)
+  console.error(`  expected sha256 ${expected}`)
+  console.error(`  actual   sha256 ${actual}`)
+  console.error('Refusing to use it.')
+  process.exit(1)
 }
 
-if (hasBinaries(TARGET)) {
-  console.log('already present: vendor/pgsql')
+function hasBinaries(dir) {
+  return existsSync(join(dir, 'bin', `initdb${EXT}`)) && existsSync(join(dir, 'bin', `pg_ctl${EXT}`))
+}
+
+/** Asks the binaries themselves what they are. */
+function versionOf(dir) {
+  const output = execFileSync(join(dir, 'bin', `postgres${EXT}`), ['--version'], { encoding: 'utf8' }).trim()
+  const match = /(\d+)\.(\d+)/.exec(output)
+  if (match === null) throw new Error(`could not read a version out of "${output}"`)
+  return { short: match[0], text: output, major: Number(match[1]) }
+}
+
+async function binaryHashes(dir) {
+  const hashes = {}
+  for (const name of KEY_BINARIES) {
+    const file = join(dir, 'bin', `${name}${EXT}`)
+    if (existsSync(file)) hashes[`bin/${name}${EXT}`] = await sha256(file)
+  }
+  return hashes
+}
+
+if (hasBinaries(TARGET) && existsSync(RECORD)) {
+  console.log('already present: vendor/pgsql (run make-release to check it against its record)')
 } else if (from !== null) {
   if (!hasBinaries(from)) {
-    console.error(`${from} does not look like a PostgreSQL folder (no bin\\initdb.exe).`)
+    console.error(`${from} does not look like a PostgreSQL folder (no bin\\initdb).`)
     process.exit(1)
   }
-  console.log(`copying the PostgreSQL binaries from ${from}`)
+  const version = versionOf(from)
+  if (version.major !== PINS.major) {
+    console.error(`${from} is ${version.text}; this program needs PostgreSQL ${PINS.major}.`)
+    console.error('The backup job refuses a pg_dump whose major differs from the server, so the two must match.')
+    process.exit(1)
+  }
+  console.log(`copying the PostgreSQL binaries from ${from} (${version.text})`)
   rmSync(TARGET, { recursive: true, force: true })
   for (const part of ['bin', 'lib', 'share']) {
     if (existsSync(join(from, part))) cpSync(join(from, part), join(TARGET, part), { recursive: true })
   }
+  writeFileSync(
+    RECORD,
+    JSON.stringify(
+      {
+        source: 'from',
+        from: resolve(from),
+        url: null,
+        zipSha256: null,
+        pinned: false,
+        version: version.short,
+        versionText: version.text,
+        major: version.major,
+        binaries: await binaryHashes(TARGET),
+        recordedAt: new Date().toISOString(),
+      },
+      null,
+      2,
+    ) + '\n',
+  )
+  console.log('recorded: these binaries are NOT from the pinned zip (make-release will say so)')
 } else {
-  const zipPath = join(VENDOR, 'postgresql-win-x64.zip')
-  await download(URL, zipPath)
+  const zipPath = join(VENDOR, `postgresql-${PINS.version}-windows-x64-binaries.zip`)
+  if (existsSync(zipPath)) {
+    const actual = await sha256(zipPath)
+    if (actual !== PINS.zipSha256) refuse(zipPath, PINS.zipSha256, actual)
+  } else {
+    await download(PINS.url, zipPath)
+    const actual = await sha256(zipPath)
+    if (actual !== PINS.zipSha256) refuse(zipPath, PINS.zipSha256, actual)
+    console.log('zip sha256 verified against the pin')
+  }
+
   const unpacked = join(VENDOR, 'postgres-unpacked')
   rmSync(unpacked, { recursive: true, force: true })
   console.log('unpacking (this takes a few minutes)')
   extractZip(zipPath, unpacked)
   rmSync(TARGET, { recursive: true, force: true })
-  cpSync(join(unpacked, 'pgsql'), TARGET, { recursive: true })
+  const root = existsSync(join(unpacked, 'pgsql')) ? join(unpacked, 'pgsql') : unpacked
+  if (!hasBinaries(root)) {
+    console.error(`the zip did not contain a pgsql folder with bin\\initdb (found: ${readdirSync(unpacked).join(', ')})`)
+    process.exit(1)
+  }
+  cpSync(root, TARGET, { recursive: true })
   rmSync(unpacked, { recursive: true, force: true })
   rmSync(zipPath, { force: true })
+
+  const version = versionOf(TARGET)
+  if (version.major !== PINS.major) {
+    console.error(`the zip contained ${version.text}; this program needs PostgreSQL ${PINS.major}.`)
+    process.exit(1)
+  }
+  writeFileSync(
+    RECORD,
+    JSON.stringify(
+      {
+        source: 'download',
+        from: null,
+        url: PINS.url,
+        zipSha256: PINS.zipSha256,
+        pinned: true,
+        version: version.short,
+        versionText: version.text,
+        major: version.major,
+        binaries: await binaryHashes(TARGET),
+        recordedAt: new Date().toISOString(),
+      },
+      null,
+      2,
+    ) + '\n',
+  )
 }
 
 if (!hasBinaries(TARGET)) {
@@ -71,7 +173,7 @@ if (!hasBinaries(TARGET)) {
   process.exit(1)
 }
 
-const version = (await import('node:child_process')).execFileSync(join(TARGET, 'bin', 'postgres.exe'), ['--version'], {
-  encoding: 'utf8',
-}).trim()
-console.log(`postgres ready: vendor/pgsql (${version})`)
+// The record sits inside pgsql\, so it travels with the binaries into the
+// release and the release can name the exact files it ships.
+const record = JSON.parse(readFileSync(RECORD, 'utf8'))
+console.log(`postgres ready: vendor/pgsql (${record.version}, ${record.pinned ? 'pinned zip' : 'copied from ' + record.from})`)
