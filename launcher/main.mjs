@@ -27,7 +27,7 @@ import { appendFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'no
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { ensureAdmin } from './lib/admin.mjs'
+import { checkPassword, ensureAdmin } from './lib/admin.mjs'
 import { controlPortPath, readConfig, writeConfig } from './lib/config.mjs'
 import { createControlServer } from './lib/control.mjs'
 import { makeLogger } from './lib/log.mjs'
@@ -253,7 +253,10 @@ function superviseApi() {
   }
   apiRestarts.push(now)
   setTimeout(() => {
-    if (stopping) return
+    // Re-checked when the timer fires, not when it was set. A restart pressed in
+    // the three seconds in between has already started a new API, and starting
+    // another one here would leave two running with only one of them tracked.
+    if (stopping || restartingApi || !supervisionEnabled || apiChild !== null) return
     try {
       startApi()
     } catch (error) {
@@ -508,6 +511,15 @@ function newSecret(bytes = 48) {
 }
 
 async function applySetup(data) {
+  // The app's own password rule, before anything is written: a password it would
+  // refuse must not become the admin's password just because the launcher only
+  // counted characters.
+  await checkPassword({
+    appDir: PATHS.app,
+    username: String(data.username).trim().toLowerCase(),
+    password: String(data.password),
+  })
+
   const port = await findFreePort(Number(data.port), '0.0.0.0')
   const apiPort = await findFreePort(3100, '127.0.0.1')
   const pgPort = await findFreePort(5433, '127.0.0.1')

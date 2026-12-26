@@ -23,7 +23,8 @@ import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rm
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { stopTree } from '../launcher/lib/proc.mjs'
+import { findFreePort } from '../launcher/lib/net.mjs'
+import { stopTree, waitExit } from '../launcher/lib/proc.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const caseArg = process.argv.includes('--case') ? process.argv[process.argv.indexOf('--case') + 1] : 'all'
@@ -72,12 +73,30 @@ function makeRoot(env) {
   mkdirSync(join(root, 'app', 'dist', 'db'), { recursive: true })
   mkdirSync(join(root, 'app', 'dist-web'), { recursive: true })
   writeFileSync(join(root, 'app', 'dist-web', 'index.html'), '<html></html>')
-  writeFileSync(join(root, 'app', 'package.json'), '{"name":"fake","version":"0.0.0"}')
+  writeFileSync(join(root, 'app', 'package.json'), '{"name":"fake","version":"0.0.0","type":"module"}')
+  mkdirSync(join(root, 'app', 'dist', 'lib'), { recursive: true })
+  writeFileSync(
+    join(root, 'app', 'dist', 'lib', 'passwords.js'),
+    `export function checkPasswordRules(plain, username) {
+      const reasons = []
+      if (plain.length < 10) reasons.push('at least 10 characters')
+      if (plain.toLowerCase() === String(username).toLowerCase()) reasons.push('not the same as the username')
+      if (plain.toLowerCase() === 'password123') reasons.push('not one of the 200 most common passwords')
+      if (reasons.length > 0) {
+        const error = new Error('That password is not allowed')
+        error.details = { reasons }
+        throw error
+      }
+    }
+    export async function hashPassword(plain) {
+      return 'argon2id$fake$' + Buffer.from(plain).toString('base64')
+    }`,
+  )
   writeFileSync(
     join(root, 'app', 'dist', 'server.js'),
     `import { createServer } from 'node:http'
 import { appendFileSync } from 'node:fs'
-appendFileSync(process.env.CALLS_FILE, 'api-start\\n')
+appendFileSync(process.env.CALLS_FILE, 'api-start ' + process.pid + '\\n')
 ${env.apiCrash ? 'process.exit(1)' : `
 createServer((req, res) => {
   if (req.url === '/health') { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"status":"ok"}') }
@@ -145,6 +164,15 @@ function freePort(start) {
 
 // ---------------------------------------------------------------- case a and b
 
+/** Three free ports, so a leaked process from an earlier run cannot poison a case. */
+async function ports() {
+  return {
+    controlPort: await findFreePort(8891, '127.0.0.1'),
+    appPort: await findFreePort(8901, '127.0.0.1'),
+    apiPort: await findFreePort(8911, '127.0.0.1'),
+  }
+}
+
 async function runBootCase({ label, env, expect, timeoutMs }) {
   console.log(`\n${label}`)
   const { root, calls } = makeRoot(env)
@@ -162,7 +190,7 @@ async function runBootCase({ label, env, expect, timeoutMs }) {
     expect({ log, called })
   } finally {
     child.kill()
-    await sleep(500)
+    await waitExit(child, 8000)
     rmSync(root, { recursive: true, force: true })
   }
 }
@@ -170,7 +198,7 @@ async function runBootCase({ label, env, expect, timeoutMs }) {
 if (caseArg === 'all' || caseArg === 'a') {
   await runBootCase({
     label: 'a. PostgreSQL started, readiness never passes',
-    env: { pgReadyExit: 1, controlPort: 8891, appPort: 8892, apiPort: 8893 },
+    env: { pgReadyExit: 1, ...(await ports()) },
     timeoutMs: 60_000,
     expect: ({ log, called }) => {
       check('pg_ctl start was called', called.includes('pg-start'))
@@ -183,7 +211,7 @@ if (caseArg === 'all' || caseArg === 'a') {
 
 if (caseArg === 'all' || caseArg === 'b') {
   console.log('\nb. the API dies straight after it is started')
-  const env = { apiCrash: true, controlPort: 8894, appPort: 8895, apiPort: 8896 }
+  const env = { apiCrash: true, ...(await ports()) }
   const { root, calls } = makeRoot(env)
   const child = spawn(process.execPath, [join(root, 'launcher', 'main.mjs'), '--quiet'], {
     env: { ...process.env, CALLS_FILE: calls },
@@ -193,18 +221,18 @@ if (caseArg === 'all' || caseArg === 'b') {
     // The supervisor waits three seconds before putting a dead API back, so ten
     // seconds of watching is enough to see whether it did.
     await sleep(10_000)
-    const afterCrash = readFileSync(calls, 'utf8').split('\n').filter((line) => line === 'api-start').length
+    const afterCrash = readFileSync(calls, 'utf8').split('\n').filter((line) => line.startsWith('api-start')).length
     check('the API is not put back while the start is still being resolved', afterCrash === 1, `starts: ${afterCrash}`)
 
     await fetch(`http://127.0.0.1:${env.controlPort}/stop`, { method: 'POST' }).catch(() => {})
     await sleep(4000)
-    const afterStop = readFileSync(calls, 'utf8').split('\n').filter((line) => line === 'api-start').length
+    const afterStop = readFileSync(calls, 'utf8').split('\n').filter((line) => line.startsWith('api-start')).length
     const log = existsSync(join(root, 'logs', 'launcher.log')) ? readFileSync(join(root, 'logs', 'launcher.log'), 'utf8') : ''
     check('a stop does not resurrect the API either', afterStop === 1, `starts: ${afterStop}`)
     check('the launcher stopped cleanly', log.includes('stopped'))
   } finally {
     child.kill()
-    await sleep(500)
+    await waitExit(child, 8000)
     rmSync(root, { recursive: true, force: true })
   }
 }
@@ -269,6 +297,111 @@ function isAlive(pid) {
     return state !== 'Z' && state !== 'X'
   } catch {
     return true
+  }
+}
+
+if (caseArg === 'all' || caseArg === 'd') {
+  console.log('\nd. a restart pressed while the supervisor is waiting to respawn')
+  const env = await ports()
+  const { root, calls } = makeRoot(env)
+  const child = spawn(process.execPath, [join(root, 'launcher', 'main.mjs'), '--quiet'], {
+    env: { ...process.env, CALLS_FILE: calls },
+    stdio: 'ignore',
+  })
+  try {
+    const up = await waitForStatus(env.controlPort, 'شغال', 30_000)
+    check('the program came up', up)
+
+    const starts = () => readFileSync(calls, 'utf8').split('\n').filter((line) => line.startsWith('api-start')).length
+    const firstPid = Number((readFileSync(calls, 'utf8').match(/api-start (\d+)/) ?? [])[1] ?? 0)
+    check('the API was started once', starts() === 1)
+
+    // Killed the way a crash would, then restart pressed inside the supervisor's
+    // three-second window: without the re-check this is where a second API is
+    // started and the first is left orphaned.
+    try {
+      process.kill(firstPid, 'SIGKILL')
+    } catch {
+      // Already gone.
+    }
+    await sleep(400)
+    await fetch(`http://127.0.0.1:${env.controlPort}/restart`, { method: 'POST' }).catch(() => {})
+    await sleep(8000)
+
+    const total = starts()
+    if (total !== 2) {
+      console.log('--- calls ---')
+      console.log(readFileSync(calls, 'utf8'))
+      console.log('--- launcher log ---')
+      console.log(readFileSync(join(root, 'logs', 'launcher.log'), 'utf8').split('\n').slice(-12).join('\n'))
+    }
+    check('exactly one API was started for the restart', total === 2, `starts: ${total}`)
+    const healthy = await fetch(`http://127.0.0.1:${env.apiPort}/health`).then((r) => r.ok).catch(() => false)
+    check('the API answers after the restart', healthy)
+  } finally {
+    await fetch(`http://127.0.0.1:${env.controlPort}/stop`, { method: 'POST' }).catch(() => {})
+    await sleep(1500)
+    child.kill()
+    await waitExit(child, 8000)
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+if (caseArg === 'all' || caseArg === 'e') {
+  console.log("\ne. the setup page uses the app's own password rule, then the program comes up")
+  const env = await ports()
+  const { root, calls } = makeRoot(env)
+  // No config yet, so this is a real first run: the launcher picks its own control
+  // port and writes it to run\control.port. Read it from there.
+  rmSync(join(root, 'config', 'shaheen.json'), { force: true })
+  const child = spawn(process.execPath, [join(root, 'launcher', 'main.mjs'), '--quiet'], {
+    env: { ...process.env, CALLS_FILE: calls },
+    stdio: 'ignore',
+  })
+  const portFile = join(root, 'run', 'control.port')
+  for (let attempt = 0; attempt < 60 && !existsSync(portFile); attempt += 1) await sleep(200)
+  env.controlPort = Number(readFileSync(portFile, 'utf8').trim())
+  console.log(`  (first-run control port ${env.controlPort})`)
+  const form = (password) => ({
+    username: 'admin',
+    fullName: 'محمد أحمد',
+    password,
+    password2: password,
+    port: env.appPort,
+    backupCopyDir: '',
+    autostart: false,
+  })
+  try {
+    await waitForStatus(env.controlPort, 'الإعداد الأول', 15_000)
+
+    const weak = await fetch(`http://127.0.0.1:${env.controlPort}/setup`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(form('password123')),
+    })
+    const weakBody = await weak.json()
+    check('a password the app refuses is refused here', weak.ok === false, JSON.stringify(weakBody))
+    check('the refusal says why, in Arabic', String(weakBody.error ?? '').includes('مرفوضة'), String(weakBody.error ?? ''))
+    check('nothing was written before the password passed', !existsSync(join(root, 'config', 'shaheen.json')))
+
+    const good = await fetch(`http://127.0.0.1:${env.controlPort}/setup`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(form('a-good-long-password')),
+    })
+    check('a password that passes is accepted', good.ok === true)
+
+    const running = await waitForStatus(env.controlPort, 'شغال', 30_000)
+    check('the program reaches "running"', running)
+    const config = JSON.parse(readFileSync(join(root, 'config', 'shaheen.json'), 'utf8'))
+    check('the admin password is not kept in the config', config.admin.password === undefined)
+    check('the API was started', readFileSync(calls, 'utf8').includes('api-start'))
+  } finally {
+    await fetch(`http://127.0.0.1:${env.controlPort}/stop`, { method: 'POST' }).catch(() => {})
+    await sleep(1500)
+    child.kill()
+    await waitExit(child, 8000)
+    rmSync(root, { recursive: true, force: true })
   }
 }
 

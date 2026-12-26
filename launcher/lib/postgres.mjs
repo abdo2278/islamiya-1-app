@@ -158,14 +158,24 @@ export async function sql({ root, port, user, password, database = 'postgres', s
   const file = join(dir, 'run.sql')
   writeFileSync(file, statements, { encoding: 'utf8', mode: 0o600 })
   try {
-    // psql's own binding: a statement says :'name' and the value never becomes
-    // part of the SQL text, so a quote or a backslash in a password or a name
-    // cannot change the statement.
-    const bindings = Object.entries(vars ?? {}).flatMap(([key, value]) => ['-v', `${key}=${value}`])
+    // psql's own binding, read from the environment inside psql: a statement says
+    // :'name' and the value never becomes part of the SQL text, so a quote in a
+    // name cannot change the statement — and it never reaches the command line
+    // either, where a process list would show it.
+    const bindings = Object.entries(vars ?? {})
+    const env = { ...process.env, PGPASSWORD: password }
+    const prelude = bindings
+      .map(([key]) => {
+        env[`SHAHEEN_SQL_${key.toUpperCase()}`] = String(vars[key])
+        return `\\getenv ${key} SHAHEEN_SQL_${key.toUpperCase()}`
+      })
+      .join('\n')
+    writeFileSync(file, prelude === '' ? statements : `${prelude}\n${statements}`, { encoding: 'utf8', mode: 0o600 })
+
     const result = await run(
       psql,
-      ['-h', '127.0.0.1', '-p', String(port), '-U', user, '-d', database, '-X', '-q', '-t', '-A', '-v', 'ON_ERROR_STOP=1', ...bindings, '-f', file],
-      { env: { ...process.env, PGPASSWORD: password }, logFile, timeoutMs: 120_000 },
+      ['-h', '127.0.0.1', '-p', String(port), '-U', user, '-d', database, '-X', '-q', '-t', '-A', '-v', 'ON_ERROR_STOP=1', '-f', file],
+      { env, logFile, timeoutMs: 120_000 },
     )
     if (result.code !== 0) {
       throw new Error(`psql failed:\n${tailOf(result.output)}`)

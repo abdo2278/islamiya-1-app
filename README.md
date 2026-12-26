@@ -74,10 +74,16 @@ shipped binary can be traced to the published artefact rather than to a folder.
 any platform and needs no database.
 
 `node scripts/check-boot.mjs` runs the launcher itself against fake `initdb`,
-`pg_ctl`, `pg_isready`, `psql` and API, to prove the failure paths: that a
-PostgreSQL this run started is stopped again when the readiness wait fails, that
-a killed API is not respawned while the start is still being resolved, and that
-stopping a process takes its children with it.
+`pg_ctl`, `pg_isready`, `psql`, a fake password module and a fake API, to prove
+the paths that only fail in the field:
+
+- **a** a PostgreSQL this run started is stopped again when the readiness wait fails;
+- **b** a killed API is not respawned while the start is still being resolved;
+- **c** stopping a process takes its children with it;
+- **d** a restart pressed inside the supervisor's three-second window starts one
+  API, not two (remove the guard in `superviseApi` and this case fails with three);
+- **e** the setup page applies the app's own password rule before anything is
+  written, then a good password carries the whole start through to "running".
 
 `make-release` copies the app out of the app repo on every run (`--skip-sync` to
 stop that, and then it says what it is shipping).
