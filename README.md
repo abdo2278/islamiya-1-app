@@ -73,6 +73,15 @@ shipped binary can be traced to the published artefact rather than to a folder.
 `npm run check` is the smoke test for the launcher's own two servers; it runs on
 any platform and needs no database.
 
+`node scripts/check-boot.mjs` runs the launcher itself against fake `initdb`,
+`pg_ctl`, `pg_isready`, `psql` and API, to prove the failure paths: that a
+PostgreSQL this run started is stopped again when the readiness wait fails, that
+a killed API is not respawned while the start is still being resolved, and that
+stopping a process takes its children with it.
+
+`make-release` copies the app out of the app repo on every run (`--skip-sync` to
+stop that, and then it says what it is shipping).
+
 ## The release folder
 
 ```

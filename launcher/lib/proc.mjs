@@ -11,7 +11,7 @@
  * leaves the next start fighting the previous one for a port or a data folder.
  */
 import { execFileSync, spawn } from 'node:child_process'
-import { appendFileSync } from 'node:fs'
+import { appendFileSync, readFileSync, readdirSync } from 'node:fs'
 
 /**
  * @param {string} exe
@@ -65,6 +65,50 @@ export function tailOf(output, lines = 12) {
   return output.trim().split('\n').slice(-lines).join('\n')
 }
 
+/** Every process below this one, depth first, from /proc. */
+function descendants(pid) {
+  const children = new Map()
+  try {
+    for (const entry of readdirSync('/proc')) {
+      if (!/^\d+$/.test(entry)) continue
+      try {
+        const stat = readFileSync(`/proc/${entry}/stat`, 'utf8')
+        const parent = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1])
+        if (!children.has(parent)) children.set(parent, [])
+        children.get(parent).push(Number(entry))
+      } catch {
+        // The process ended while we were reading.
+      }
+    }
+  } catch {
+    return []
+  }
+  const found = []
+  const walk = (parent) => {
+    for (const child of children.get(parent) ?? []) {
+      found.push(child)
+      walk(child)
+    }
+  }
+  walk(pid)
+  return found
+}
+
+function isRunning(pid) {
+  try {
+    process.kill(pid, 0)
+  } catch {
+    return false
+  }
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
+    const state = stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3)
+    return state !== 'Z' && state !== 'X'
+  } catch {
+    return true
+  }
+}
+
 /** Resolves true when the child has exited, false when the wait ran out. */
 export function waitExit(child, timeoutMs) {
   if (child === null || child === undefined) return Promise.resolve(true)
@@ -92,22 +136,59 @@ export function waitExit(child, timeoutMs) {
 export async function stopTree(child, { graceMs = 8000, log } = {}) {
   if (child === null || child === undefined) return true
   const pid = child.pid
-  try {
-    child.kill()
-  } catch {
-    // Already gone.
-  }
-  if (await waitExit(child, graceMs)) return true
 
-  log?.warn?.(`process ${pid} did not stop within ${Math.round(graceMs / 1000)}s; forcing`)
-  try {
-    if (process.platform === 'win32') {
+  if (process.platform === 'win32') {
+    // There is no graceful signal on Windows: child.kill() is TerminateProcess,
+    // and it leaves the children (the print browser, pg_dump) running. /T walks
+    // the tree and /F stops asking. Done first, because once the parent is gone
+    // there is no tree left to walk.
+    try {
       execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' })
-    } else {
-      process.kill(pid, 'SIGKILL')
+    } catch {
+      // Already gone, or not ours.
     }
-  } catch {
-    // Nothing left to kill.
+    return waitExit(child, 5000)
   }
+
+  // POSIX. Two things, because one alone is not enough: the child leads its own
+  // group (it is started with detached), so -pid reaches everything it started;
+  // and its descendants are listed and signalled by pid, because a group signal
+  // does not always reach a grandchild that was re-parented on the way.
+  //
+  // The list is taken once, before anything is signalled: as soon as the parent
+  // dies its children belong to init, and a later scan would find nothing to
+  // kill while they are still running.
+  const family = descendants(pid)
+
+  const signalGroup = (signal) => {
+    try {
+      process.kill(-pid, signal)
+    } catch {
+      try {
+        child.kill(signal)
+      } catch {
+        // Already gone.
+      }
+    }
+  }
+  const signalFamily = (signal) => {
+    for (const descendant of family) {
+      try {
+        process.kill(descendant, signal)
+      } catch {
+        // Already gone.
+      }
+    }
+  }
+
+  signalGroup('SIGTERM')
+  signalFamily('SIGTERM')
+
+  const parentGone = await waitExit(child, graceMs)
+  if (parentGone && family.every((descendant) => !isRunning(descendant))) return true
+
+  log?.warn?.(`process ${pid} or its children did not stop within ${Math.round(graceMs / 1000)}s; forcing`)
+  signalGroup('SIGKILL')
+  signalFamily('SIGKILL')
   return waitExit(child, 5000)
 }

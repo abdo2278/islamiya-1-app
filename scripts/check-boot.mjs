@@ -1,0 +1,276 @@
+/**
+ * The start-up failure paths, run for real.
+ *
+ * Everything here is a stand-in except the launcher itself: fake `initdb`,
+ * `pg_ctl`, `pg_isready` and `psql` shell scripts, and a fake API, arranged so a
+ * chosen step fails. The launcher is then started as a process, exactly as the
+ * Start shortcut starts it, and the test reads what it actually did: which
+ * programs it called, in what order, and what is left running afterwards.
+ *
+ * Three things this proves, which no amount of reading the code can:
+ *
+ *   a. PostgreSQL is stopped again when it started and the readiness wait failed
+ *      — the ordering that would otherwise leave a server holding the data folder;
+ *   b. a killed API is not put back by the supervisor while the launcher is
+ *      tearing the start down;
+ *   c. stopping a process takes its children with it, not just the parent.
+ *
+ *   node scripts/check-boot.mjs            (all three)
+ *   node scripts/check-boot.mjs --case c
+ */
+import { execFileSync, spawn } from 'node:child_process'
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { stopTree } from '../launcher/lib/proc.mjs'
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const caseArg = process.argv.includes('--case') ? process.argv[process.argv.indexOf('--case') + 1] : 'all'
+const quiet = { info() {}, warn() {}, error() {}, tail: () => '', file: 'log' }
+
+let failures = 0
+function check(name, condition, detail = '') {
+  if (condition) console.log(`  ok   ${name}`)
+  else {
+    failures += 1
+    console.log(`  FAIL ${name} ${detail}`)
+  }
+}
+
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms))
+
+/** A folder that looks enough like a release for the launcher to start. */
+function makeRoot(env) {
+  const root = mkdtempSync(join(tmpdir(), 'islamiya-boot-'))
+  const calls = join(root, 'calls.txt')
+  writeFileSync(calls, '')
+
+  cpSync(join(ROOT, 'launcher'), join(root, 'launcher'), { recursive: true })
+
+  const bin = join(root, 'pgsql', 'bin')
+  mkdirSync(bin, { recursive: true })
+  const script = (name, body) => {
+    writeFileSync(join(bin, name), `#!/bin/sh\nCALLS="${calls}"\n${body}\n`)
+    chmodSync(join(bin, name), 0o755)
+  }
+  script('initdb', 'echo initdb >> "$CALLS"\nfor last; do :; done\nexit 0')
+  script(
+    'pg_ctl',
+    [
+      'case "$1" in',
+      '  status) echo status >> "$CALLS"; exit 3 ;;',
+      '  start) echo pg-start >> "$CALLS"; exit 0 ;;',
+      '  stop) echo pg-stop >> "$CALLS"; exit 0 ;;',
+      'esac',
+      'exit 0',
+    ].join('\n'),
+  )
+  script('pg_isready', `echo pg-isready >> "$CALLS"\nexit ${env.pgReadyExit ?? 0}`)
+  script('psql', 'echo psql >> "$CALLS"\nexit 0')
+
+  mkdirSync(join(root, 'app', 'dist', 'db'), { recursive: true })
+  mkdirSync(join(root, 'app', 'dist-web'), { recursive: true })
+  writeFileSync(join(root, 'app', 'dist-web', 'index.html'), '<html></html>')
+  writeFileSync(join(root, 'app', 'package.json'), '{"name":"fake","version":"0.0.0"}')
+  writeFileSync(
+    join(root, 'app', 'dist', 'server.js'),
+    `import { createServer } from 'node:http'
+import { appendFileSync } from 'node:fs'
+appendFileSync(process.env.CALLS_FILE, 'api-start\\n')
+${env.apiCrash ? 'process.exit(1)' : `
+createServer((req, res) => {
+  if (req.url === '/health') { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"status":"ok"}') }
+  else { res.writeHead(404); res.end() }
+}).listen(Number(process.env.PORT), '127.0.0.1')`}
+`,
+  )
+  for (const script of ['migrate.js', 'grants.js']) {
+    writeFileSync(join(root, 'app', 'dist', 'db', script), 'process.exit(0)\n')
+  }
+
+  mkdirSync(join(root, 'config'), { recursive: true })
+  writeFileSync(
+    join(root, 'config', 'shaheen.json'),
+    JSON.stringify(
+      {
+        version: 1,
+        createdAt: new Date().toISOString(),
+        controlPort: env.controlPort,
+        app: { port: env.appPort, apiPort: env.apiPort },
+        database: {
+          port: 5599,
+          database: 'shaheen',
+          superuser: 'postgres',
+          superuserPassword: 'fake-superuser-password',
+          ownerPassword: 'fake-owner-password',
+          appPassword: 'fake-app-password',
+        },
+        secrets: { jwt: 'x'.repeat(64), print: 'y'.repeat(64) },
+        backup: { copyDir: '' },
+        autostart: false,
+      },
+      null,
+      2,
+    ),
+  )
+  return { root, calls }
+}
+
+async function waitForStatus(port, needle, timeoutMs) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/status`, { signal: AbortSignal.timeout(1500) })
+      const text = await response.text()
+      if (text.includes(needle)) return true
+    } catch {
+      // Not up yet.
+    }
+    await sleep(300)
+  }
+  return false
+}
+
+function freePort(start) {
+  for (let port = start; port < start + 40; port += 1) {
+    try {
+      execFileSync('sh', ['-c', `command -v lsof >/dev/null && lsof -i :${port} >/dev/null 2>&1`])
+    } catch {
+      return port
+    }
+  }
+  return start
+}
+
+// ---------------------------------------------------------------- case a and b
+
+async function runBootCase({ label, env, expect, timeoutMs }) {
+  console.log(`\n${label}`)
+  const { root, calls } = makeRoot(env)
+  const child = spawn(process.execPath, [join(root, 'launcher', 'main.mjs'), '--quiet'], {
+    env: { ...process.env, CALLS_FILE: calls },
+    stdio: 'ignore',
+  })
+
+  try {
+    const failed = await waitForStatus(env.controlPort, 'واقف بسبب خطأ', timeoutMs)
+    check('the launcher reports the failed start on its status page', failed)
+
+    const log = existsSync(join(root, 'logs', 'launcher.log')) ? readFileSync(join(root, 'logs', 'launcher.log'), 'utf8') : ''
+    const called = readFileSync(calls, 'utf8').split('\n').filter(Boolean)
+    expect({ log, called })
+  } finally {
+    child.kill()
+    await sleep(500)
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+if (caseArg === 'all' || caseArg === 'a') {
+  await runBootCase({
+    label: 'a. PostgreSQL started, readiness never passes',
+    env: { pgReadyExit: 1, controlPort: 8891, appPort: 8892, apiPort: 8893 },
+    timeoutMs: 60_000,
+    expect: ({ log, called }) => {
+      check('pg_ctl start was called', called.includes('pg-start'))
+      check('the readiness check ran', called.includes('pg-isready'))
+      check('teardown stopped the PostgreSQL this run started', called.includes('pg-stop'), `calls: ${called.join(', ')}`)
+      check('the log says why', log.includes('postgres started but never accepted a connection'))
+    },
+  })
+}
+
+if (caseArg === 'all' || caseArg === 'b') {
+  console.log('\nb. the API dies straight after it is started')
+  const env = { apiCrash: true, controlPort: 8894, appPort: 8895, apiPort: 8896 }
+  const { root, calls } = makeRoot(env)
+  const child = spawn(process.execPath, [join(root, 'launcher', 'main.mjs'), '--quiet'], {
+    env: { ...process.env, CALLS_FILE: calls },
+    stdio: 'ignore',
+  })
+  try {
+    // The supervisor waits three seconds before putting a dead API back, so ten
+    // seconds of watching is enough to see whether it did.
+    await sleep(10_000)
+    const afterCrash = readFileSync(calls, 'utf8').split('\n').filter((line) => line === 'api-start').length
+    check('the API is not put back while the start is still being resolved', afterCrash === 1, `starts: ${afterCrash}`)
+
+    await fetch(`http://127.0.0.1:${env.controlPort}/stop`, { method: 'POST' }).catch(() => {})
+    await sleep(4000)
+    const afterStop = readFileSync(calls, 'utf8').split('\n').filter((line) => line === 'api-start').length
+    const log = existsSync(join(root, 'logs', 'launcher.log')) ? readFileSync(join(root, 'logs', 'launcher.log'), 'utf8') : ''
+    check('a stop does not resurrect the API either', afterStop === 1, `starts: ${afterStop}`)
+    check('the launcher stopped cleanly', log.includes('stopped'))
+  } finally {
+    child.kill()
+    await sleep(500)
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+// -------------------------------------------------------------------- case c
+
+if (caseArg === 'all' || caseArg === 'c') {
+  console.log('\nc. stopping a process takes its children with it')
+  const marker = mkdtempSync(join(tmpdir(), 'islamiya-tree-'))
+  const childFile = join(marker, 'grandchild.pid')
+  const parent = spawn(
+    process.execPath,
+    [
+      '--input-type=module',
+      '--eval',
+      `
+      import { spawn } from 'node:child_process'
+      import { writeFileSync } from 'node:fs'
+      const grandchild = spawn(process.execPath, ['--input-type=module', '--eval', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
+      writeFileSync(process.env.CHILD_FILE, String(grandchild.pid))
+      setInterval(() => {}, 1000)
+      `,
+    ],
+    { detached: true, stdio: 'ignore', env: { ...process.env, CHILD_FILE: childFile } },
+  )
+
+  let grandchildPid = 0
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    if (existsSync(childFile)) {
+      grandchildPid = Number(readFileSync(childFile, 'utf8'))
+      if (grandchildPid > 0) break
+    }
+    await sleep(150)
+  }
+  check('the grandchild is running before the stop', grandchildPid > 0 && isAlive(grandchildPid))
+
+  await stopTree(parent, { graceMs: 3000, log: quiet })
+  await sleep(800)
+  check('the parent is gone', !isAlive(parent.pid))
+  check('the grandchild is gone too', !isAlive(grandchildPid), `pid ${grandchildPid} still alive`)
+  rmSync(marker, { recursive: true, force: true })
+}
+
+/**
+ * Whether a pid is a running process.
+ *
+ * A zombie is not running: in a container without a reaping init, a killed
+ * orphan keeps its pid until somebody collects it, and `kill(pid, 0)` still
+ * succeeds. The state column of /proc/<pid>/stat is the honest answer.
+ */
+function isAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+  } catch {
+    return false
+  }
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
+    const after = stat.slice(stat.lastIndexOf(')') + 2)
+    const state = after.slice(0, 1)
+    return state !== 'Z' && state !== 'X'
+  } catch {
+    return true
+  }
+}
+
+console.log(failures === 0 ? '\nall boot checks passed' : `\n${failures} boot check(s) failed`)
+process.exit(failures === 0 ? 0 : 1)

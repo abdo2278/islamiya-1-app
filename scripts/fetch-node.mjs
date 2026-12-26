@@ -17,22 +17,15 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync,
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { download, extractZip, sha256 } from './lib/download.mjs'
+import { NODE_PINS } from './lib/pins.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const VENDOR = join(ROOT, 'vendor')
 const EXE = join(VENDOR, 'node.exe')
 const RECORD = join(VENDOR, 'node.json')
 
-/**
- * The pins. The zip hash is the one nodejs.org publishes in SHASUMS256.txt for
- * this release; the exe hash is the node.exe inside that zip, so the two agree
- * and either one alone would catch a swapped file.
- */
-const PINS = {
-  version: 'v22.24.0',
-  zipSha256: '4263b6f719b291ceec663d4416100e745429f3981e76eb97d362409e635e3366',
-  exeSha256: 'f691be7921d1e32d13307f3ed4ef16958d2ea36b69586c5a51043cbd220ca825',
-}
+// The pins live in scripts/lib/pins.mjs, where make-release reads the same ones.
+const PINS = NODE_PINS
 
 function arg(name, fallback) {
   const index = process.argv.indexOf(`--${name}`)

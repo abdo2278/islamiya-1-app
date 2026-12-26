@@ -23,19 +23,15 @@ import { cpSync, existsSync, readFileSync, readdirSync, rmSync, writeFileSync } 
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { download, extractZip, sha256 } from './lib/download.mjs'
+import { POSTGRES_PINS } from './lib/pins.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const VENDOR = join(ROOT, 'vendor')
 const TARGET = join(VENDOR, 'pgsql')
 const RECORD = join(TARGET, 'PGSQL-SOURCE.json')
 
-/** The pin: the release EDB publishes, and the hash published beside it. */
-const PINS = {
-  version: '17.12-1',
-  major: 17,
-  url: 'https://get.enterprisedb.com/postgresql/postgresql-17.12-1-windows-x64-binaries.zip',
-  zipSha256: 'a2cd8a774389347b70be7748ac4a37ef43cb6ee539c5fc3e85ae264b15e4a04c',
-}
+// The pins live in scripts/lib/pins.mjs, where make-release reads the same ones.
+const PINS = POSTGRES_PINS
 
 /** The files a release ships and a restore depends on. */
 const KEY_BINARIES = ['postgres', 'initdb', 'pg_ctl', 'psql', 'pg_dump']
@@ -147,6 +143,19 @@ if (hasBinaries(TARGET) && existsSync(RECORD)) {
     console.error(`the zip contained ${version.text}; this program needs PostgreSQL ${PINS.major}.`)
     process.exit(1)
   }
+
+  // The zip hash proves the download; these prove the files that will ship are
+  // the ones inside it, so a stray copy dropped into bin\ cannot ride along.
+  for (const [relative, expected] of Object.entries(PINS.binaries)) {
+    const file = join(TARGET, relative)
+    if (!existsSync(file)) {
+      console.error(`the zip did not contain ${relative}.`)
+      process.exit(1)
+    }
+    const actual = await sha256(file)
+    if (actual !== expected) refuse(`pgsql/${relative}`, expected, actual)
+  }
+  console.log(`all ${Object.keys(PINS.binaries).length} pinned binaries verified`)
   writeFileSync(
     RECORD,
     JSON.stringify(

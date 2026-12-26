@@ -87,6 +87,8 @@ let apiChild = null
 let stopping = false
 /** True when this run started PostgreSQL, so a failed start can put it back. */
 let startedPostgres = false
+/** Off while a process is being stopped on purpose, so nothing respawns it. */
+let supervisionEnabled = true
 let restartingApi = false
 let apiRestarts = []
 
@@ -203,11 +205,18 @@ function startApi() {
   if (!existsSync(join(PATHS.app, 'dist', 'server.js'))) {
     throw new Error('the API build is missing (app\\dist\\server.js). Run npm run build in the app repo, then npm run make:release here.')
   }
+  // Off until the program is actually up: a crash during the start is a failed
+  // start, and the boot sequence's own teardown is what handles it. Respawning
+  // there would hide the failure behind a loop.
+  supervisionEnabled = false
   log.info(`starting the API on 127.0.0.1:${config.app.apiPort}`)
   const child = spawn(process.execPath, [join(PATHS.app, 'dist', 'server.js')], {
     cwd: ROOT,
     env: apiEnv(),
     windowsHide: true,
+    // Its own process group on POSIX, so stopping it can take the print browser
+    // and pg_dump children with it instead of leaving them behind.
+    detached: process.platform !== 'win32',
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   const write = (chunk) => {
@@ -221,7 +230,7 @@ function startApi() {
   child.stderr.on('data', write)
   child.on('exit', (code) => {
     apiChild = null
-    if (stopping || restartingApi) return
+    if (stopping || restartingApi || !supervisionEnabled) return
     log.error(`the API stopped (exit ${code})`)
     superviseApi()
   })
@@ -255,12 +264,14 @@ function superviseApi() {
 
 async function restartApi() {
   restartingApi = true
+  supervisionEnabled = false
   await stopTree(apiChild, { log })
   apiChild = null
   restartingApi = false
   startApi()
   const up = await waitForUrl(`http://127.0.0.1:${config.app.apiPort}/health`, 60_000)
   if (!up) fail('البرنامج مش بيرد بعد إعادة التشغيل. شوف api.log.')
+  else supervisionEnabled = true
 }
 
 // -------------------------------------------------------------------- the run
@@ -297,12 +308,19 @@ async function boot() {
       logFile: PATHS.postgresLog,
       log,
     })
-    startedPostgres = await startCluster({
+
+    await startCluster({
       root: ROOT,
       dataDir: PATHS.data,
       port: config.database.port,
       logFile: PATHS.postgresLog,
       log,
+      // Recorded the moment pg_ctl says the server started, before the readiness
+      // wait: if that wait fails, this run still owns a running server and has to
+      // stop it.
+      onStarted: () => {
+        startedPostgres = true
+      },
     })
 
     setState('working', 'جاري تجهيز قاعدة البيانات…', 'wait')
@@ -337,35 +355,43 @@ async function boot() {
     state.appUrl = `http://127.0.0.1:${config.app.port}/`
     state.lanUrls = lanAddresses().map((entry) => `http://${entry.address}:${config.app.port}/`)
     writeClientShortcut()
+    // Up: from here a crash is a crash, and the supervisor puts the API back.
+    supervisionEnabled = true
     setState('running', 'شغال', 'ok')
     log.info(`ready: ${state.appUrl}  (network: ${state.lanUrls.join(', ') || 'none'})`)
-    } catch (error) {
-      // Nothing half-started is left behind: no PostgreSQL we started, no API, no
-      // port still held. The next attempt then starts from a clean machine.
-      await teardown('the start failed')
-      throw error
-    }
+  } catch (error) {
+    // Nothing half-started is left behind: no PostgreSQL this run started, no
+    // API, no port still held. The next attempt starts from a clean machine.
+    await teardown('the start failed')
+    throw error
+  }
+}
+
+/**
+ * Undoes what this run started, in the order that leaves no orphan.
+ *
+ * Only what this run started: a PostgreSQL that was already running before the
+ * launcher came up belongs to whoever started it, and stopping it here would turn
+ * a failed start into an outage.
+ */
+async function teardown(reason) {
+  log.warn(`tearing down what this run started (${reason})`)
+  // The API is going away because this run failed, not because it crashed: the
+  // supervisor must not read its exit as something to fix.
+  supervisionEnabled = false
+
+  await stopTree(apiChild, { log })
+  apiChild = null
+
+  if (webServer !== null) {
+    const server = webServer
+    webServer = null
+    await new Promise((resolve) => server.close(resolve))
   }
 
-  /**
-   * Undoes what this run started, in the order that leaves no orphan.
-   *
-   * Only what this run started: a PostgreSQL that was already running before the
-   * launcher came up belongs to whoever started it, and stopping it here would
-   * turn a failed start into an outage.
-   */
-  async function teardown(reason) {
-    log.warn(`tearing down what this run started (${reason})`)
-    await stopTree(apiChild, { log })
-    apiChild = null
-    if (webServer !== null) {
-      const server = webServer
-      webServer = null
-      await new Promise((resolve) => server.close(resolve))
-    }
-    if (startedPostgres) {
-      try {
-        await stopCluster({ root: ROOT, dataDir: PATHS.data, log })
+  if (startedPostgres) {
+    try {
+      await stopCluster({ root: ROOT, dataDir: PATHS.data, log, assumeRunning: true })
     } catch (error) {
       log.warn(`postgres did not stop during teardown: ${error.message}`)
     }
@@ -451,6 +477,7 @@ function writeClientShortcut() {
 async function shutdown(reason) {
   if (stopping) return
   stopping = true
+  supervisionEnabled = false
   setState('stopping', 'جاري الإيقاف…', 'wait')
   log.info(`stopping (${reason})`)
 

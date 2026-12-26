@@ -1,29 +1,34 @@
 /**
  * The admin account: created once, and repairable if a start died half way.
  *
- * `db/create-admin.js` refuses when the account already exists, which is right
- * for a script and wrong for a launcher: a first run that stopped after creating
- * the account would otherwise leave an install nobody can sign in to. So:
+ * The app's own `create-admin` takes the password on its command line, and a
+ * command line is readable by other processes on the machine. A launcher that
+ * keeps the password in a variable and hands it to psql through the environment
+ * is the smaller surface, so this module does the two statements itself:
  *
- *   - no account yet  -> the app's own script creates it;
- *   - account exists  -> its password is set to the one typed on the setup page,
- *                        hashed with the app's own hasher, so the password the
- *                        person chose is always the password that works;
- *   - either way      -> `must_change_password` is cleared, because the password
- *                        is theirs and not a temporary one.
+ *   - no account yet -> INSERT, with the password hashed by the app's own hasher;
+ *   - account exists -> UPDATE its hash, so a first run that stopped half way
+ *     leaves an install that can always be signed in to;
+ *   - either way      -> `must_change_password` is false, because the password is
+ *     the one the person chose on the setup page, not a temporary one.
+ *
+ * Every value is bound by psql (`:'name'`), never interpolated, and the username
+ * is checked against the same shape the setup page enforces before it is used.
  */
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { sql } from './postgres.mjs'
 import { run, tailOf } from './proc.mjs'
 
+/** The shape the setup page accepts: lower-case, no spaces, no quotes, no SQL. */
+const USERNAME = /^[a-z0-9._-]{3,32}$/
+
 /**
  * Hashes the password with the app's own hasher, in a child process.
  *
  * A child rather than an import: the hasher pulls in argon2's native module and
  * the app's module graph, and this process should not hold either. The password
- * travels in the environment, never on a command line where a process list can
- * read it.
+ * travels in the environment, never on a command line.
  */
 async function hashPassword({ appDir, env, password }) {
   const module = pathToFileURL(join(appDir, 'dist', 'lib', 'passwords.js')).href
@@ -41,43 +46,38 @@ async function hashPassword({ appDir, env, password }) {
 }
 
 export async function ensureAdmin({ appDir, connection, env, admin, logFile, log }) {
-  const { username, fullName, password } = admin
-  const connect = { ...connection, statements: '', logFile }
-  const exists = async () =>
-    (await sql({ ...connect, statements: `SELECT 1 FROM users WHERE username = '${username}';` })) === '1'
+  const username = String(admin?.username ?? '').trim().toLowerCase()
+  const fullName = String(admin?.fullName ?? '').trim()
+  const password = String(admin?.password ?? '')
 
-  if (!(await exists())) {
-    try {
-      const result = await run(
-        process.execPath,
-        [join(appDir, 'dist', 'db', 'create-admin.js'), '--username', username, '--name', fullName, '--password', password],
-        { env, logFile, timeoutMs: 120_000 },
-      )
-      if (result.code !== 0) throw new Error(`create-admin failed:\n${tailOf(result.output)}`)
-      log.info(`admin account ${username} created`)
-    } catch (error) {
-      if (!String(error.message).includes('already exists')) throw error
-      log.warn(`admin ${username} was created by an earlier attempt; setting the password from the setup page`)
-      await resetPassword({ connect, appDir, env, username, password, log })
-    }
-  } else {
-    await resetPassword({ connect, appDir, env, username, password, log })
+  if (!USERNAME.test(username)) {
+    throw new Error(`"${admin?.username ?? ''}" is not a usable user name: lower-case letters, digits, dot, dash or underscore, 3 to 32 characters.`)
   }
+  if (fullName === '') throw new Error('the admin account needs a name.')
+  if (password.length < 10) throw new Error('the admin password is shorter than ten characters.')
 
-  await sql({
-    ...connect,
-    statements: `UPDATE users SET must_change_password = false WHERE username = '${username}';`,
-  })
-  return 'ok'
-}
+  const base = { ...connection, logFile }
 
-async function resetPassword({ connect, appDir, env, username, password, log }) {
+  const existing =
+    (await sql({ ...base, vars: { username }, statements: `SELECT 1 FROM users WHERE username = :'username';` })) === '1'
+
   const hash = await hashPassword({ appDir, env, password })
-  await sql({
-    ...connect,
-    // The hash is base64 and `$`-separated: it contains no quote, and a quote
-    // would be the only way this statement could be broken.
-    statements: `UPDATE users SET password_hash = '${hash}' WHERE username = '${username}';`,
-  })
-  log.info(`password for ${username} set from the setup page`)
+
+  if (existing) {
+    await sql({
+      ...base,
+      vars: { username, hash },
+      statements: `UPDATE users SET password_hash = :'hash', must_change_password = false WHERE username = :'username';`,
+    })
+    log.info(`admin ${username} already existed; its password is the one from the setup page`)
+  } else {
+    await sql({
+      ...base,
+      vars: { username, fullName, hash },
+      statements:
+        `INSERT INTO users (username, full_name, role, password_hash, must_change_password) ` +
+        `VALUES (:'username', :'fullName', 'admin', :'hash', false);`,
+    })
+    log.info(`admin ${username} created`)
+  }
 }

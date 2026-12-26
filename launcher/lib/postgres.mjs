@@ -86,7 +86,7 @@ export async function clusterRunning({ root, dataDir }) {
 }
 
 /** Starts the cluster and waits until it accepts connections. */
-export async function startCluster({ root, dataDir, port, logFile, log }) {
+export async function startCluster({ root, dataDir, port, logFile, log, onStarted }) {
   const { pgCtl, pgIsReady } = pgBinaries(root)
 
   if (await clusterRunning({ root, dataDir })) {
@@ -103,6 +103,11 @@ export async function startCluster({ root, dataDir, port, logFile, log }) {
   if (started.code !== 0) {
     throw new Error(`postgres did not start:\n${tailOf(started.output)}`)
   }
+  // Told here, not when the readiness check passes: from this moment a server is
+  // running that this run started, and a failure in the wait below must still
+  // stop it. Otherwise a launcher that gave up would leave PostgreSQL holding
+  // the data folder and the port.
+  onStarted?.()
 
   for (let attempt = 0; attempt < 60; attempt += 1) {
     const ready = await run(pgIsReady, ['-h', '127.0.0.1', '-p', String(port)], { timeoutMs: 10_000 })
@@ -122,9 +127,13 @@ export async function startCluster({ root, dataDir, port, logFile, log }) {
  * back, the data files are flushed, and the cluster comes back without a
  * recovery pass. That is the "shut down cleanly" half of the Stop shortcut.
  */
-export async function stopCluster({ root, dataDir, log }) {
+export async function stopCluster({ root, dataDir, log, assumeRunning = false }) {
   const { pgCtl } = pgBinaries(root)
-  if (!(await clusterRunning({ root, dataDir }))) return false
+  // When this run started the server, its own record is better evidence than a
+  // fresh status check: a check that says "not running" while the server is up
+  // (a stale pid file, a moment of confusion on Windows) would skip the stop and
+  // leave it holding the data folder.
+  if (!assumeRunning && !(await clusterRunning({ root, dataDir }))) return false
   log.info('stopping postgres')
   const result = await run(pgCtl, ['stop', '-D', dataDir, '-m', 'fast', '-w', '-t', '60'], {
     timeoutMs: 90_000,
@@ -143,15 +152,19 @@ export async function stopCluster({ root, dataDir, log }) {
  * with a quote in it is then just text, and nothing a person typed ends up in a
  * process list.
  */
-export async function sql({ root, port, user, password, database = 'postgres', statements, logFile }) {
+export async function sql({ root, port, user, password, database = 'postgres', statements, logFile, vars }) {
   const { psql } = pgBinaries(root)
   const dir = mkdtempSync(join(tmpdir(), 'islamiya-sql-'))
   const file = join(dir, 'run.sql')
   writeFileSync(file, statements, { encoding: 'utf8', mode: 0o600 })
   try {
+    // psql's own binding: a statement says :'name' and the value never becomes
+    // part of the SQL text, so a quote or a backslash in a password or a name
+    // cannot change the statement.
+    const bindings = Object.entries(vars ?? {}).flatMap(([key, value]) => ['-v', `${key}=${value}`])
     const result = await run(
       psql,
-      ['-h', '127.0.0.1', '-p', String(port), '-U', user, '-d', database, '-X', '-q', '-t', '-A', '-v', 'ON_ERROR_STOP=1', '-f', file],
+      ['-h', '127.0.0.1', '-p', String(port), '-U', user, '-d', database, '-X', '-q', '-t', '-A', '-v', 'ON_ERROR_STOP=1', ...bindings, '-f', file],
       { env: { ...process.env, PGPASSWORD: password }, logFile, timeoutMs: 120_000 },
     )
     if (result.code !== 0) {

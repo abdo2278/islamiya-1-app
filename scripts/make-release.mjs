@@ -23,6 +23,7 @@ import { createHash } from 'node:crypto'
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { NODE_PINS, POSTGRES_PINS } from './lib/pins.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const RELEASE_ROOT = join(ROOT, 'release')
@@ -34,6 +35,7 @@ const skipInstall = process.argv.includes('--skip-install')
 const allowDirty = process.argv.includes('--allow-dirty')
 const allowUnknown = process.argv.includes('--allow-unknown')
 const allowUnpinnedPostgres = process.argv.includes('--allow-unpinned-postgres')
+const skipSync = process.argv.includes('--skip-sync')
 
 const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm'
 
@@ -78,8 +80,18 @@ function requireFile(path, hint) {
 // ---------------------------------------------------------------- the inputs
 
 step('the app build', () => {
-  if (!existsSync(join(ROOT, 'app', 'dist', 'server.js')) || all) {
-    execFileSync(process.execPath, [join(ROOT, 'scripts', 'sync-app.mjs')], { stdio: 'inherit' })
+  // Copied every time, not only when it is missing: a leftover app\dist from an
+  // older build is exactly how a release ships code that is not the app's.
+  if (!skipSync) {
+    try {
+      execFileSync(process.execPath, [join(ROOT, 'scripts', 'sync-app.mjs')], { stdio: 'inherit' })
+    } catch {
+      // sync-app has already said what is wrong (no app repo, or no build in it).
+      console.error('\nThe app build could not be copied. Fix that, or pass --skip-sync if app/ is already the build you mean.')
+      process.exit(1)
+    }
+  } else {
+    console.warn('--skip-sync: shipping whatever is in app/ without copying it from the app repo')
   }
   requireFile(join(ROOT, 'app', 'dist', 'server.js'), 'Run `npm run sync` in this repo.')
   requireFile(join(ROOT, 'app', 'dist-web', 'index.html'), 'Run `npm run build:web` in the app repo, then `npm run sync`.')
@@ -101,6 +113,67 @@ step('the PostgreSQL binaries', () => {
     console.error('missing: vendor/pgsql/bin/pg_ctl')
     console.error('Run `npm run fetch:postgres`.')
     process.exit(1)
+  }
+})
+
+step('the app tree is one identifiable commit', () => {
+  const manifest = JSON.parse(readFileSync(join(ROOT, 'app', 'APP-BUILD.json'), 'utf8'))
+  if (manifest.commit === null || manifest.commit === undefined) {
+    if (!allowUnknown) {
+      console.error('The app build does not come from a commit (app/APP-BUILD.json has no commit).')
+      console.error('Build the app from a git clone, or pass --allow-unknown if you know what you are shipping.')
+      process.exit(1)
+    }
+    console.warn('building from an app tree that is not a commit (--allow-unknown)')
+  }
+  if (manifest.uncommittedChanges === true && !allowDirty) {
+    console.error(`The app tree had uncommitted changes when it was copied (${manifest.appRepo}).`)
+    console.error('A release has to be reproducible: commit them, or pass --allow-dirty to ship them anyway.')
+    process.exit(1)
+  }
+  console.log(`app commit ${manifest.commit ?? 'unknown'}${manifest.uncommittedChanges ? ' (WITH UNCOMMITTED CHANGES)' : ''}`)
+})
+
+step('the binaries are the pinned ones', () => {
+  // Compared against the constants in scripts/lib/pins.mjs, never against the
+  // records the fetch scripts wrote: a record can be edited, a pin cannot.
+  const nodeHash = sha256File(join(ROOT, 'vendor', 'node.exe'))
+  if (nodeHash !== NODE_PINS.exeSha256) refuse('vendor/node.exe', NODE_PINS.exeSha256, nodeHash)
+  console.log(`node ${NODE_PINS.version}: sha256 matches the pin`)
+
+  requireFile(join(ROOT, 'vendor', 'pgsql', 'PGSQL-SOURCE.json'), 'Run `npm run fetch:postgres`.')
+  const record = JSON.parse(readFileSync(join(ROOT, 'vendor', 'pgsql', 'PGSQL-SOURCE.json'), 'utf8'))
+
+  if (record.pinned === true) {
+    if (record.zipSha256 !== POSTGRES_PINS.zipSha256) {
+      refuse('the recorded PostgreSQL zip', POSTGRES_PINS.zipSha256, String(record.zipSha256))
+    }
+    for (const [relative, expected] of Object.entries(POSTGRES_PINS.binaries)) {
+      const file = join(ROOT, 'vendor', 'pgsql', relative)
+      if (!existsSync(file)) {
+        console.error(`missing: vendor/pgsql/${relative}`)
+        console.error('Run `npm run fetch:postgres` again.')
+        process.exit(1)
+      }
+      const actual = sha256File(file)
+      if (actual !== expected) refuse(`vendor/pgsql/${relative}`, expected, actual)
+    }
+    console.log(`postgres ${POSTGRES_PINS.version}: ${Object.keys(POSTGRES_PINS.binaries).length} binaries match the pins`)
+  } else {
+    const note = `these PostgreSQL binaries were copied from ${record.from}, not from the pinned zip`
+    if (!allowUnpinnedPostgres) {
+      console.error(`The PostgreSQL binaries are not pinned: ${note}.`)
+      console.error('Run `npm run fetch:postgres` without --from to get the published zip, or pass')
+      console.error('--allow-unpinned-postgres to ship these anyway (RELEASE.json will say so).')
+      process.exit(1)
+    }
+    console.warn(`shipping unpinned PostgreSQL: ${note}`)
+    // Still: the files must be the ones that were recorded, so a swap after the
+    // copy is caught even on this path.
+    for (const [relative, expected] of Object.entries(record.binaries ?? {})) {
+      const actual = sha256File(join(ROOT, 'vendor', 'pgsql', relative))
+      if (actual !== expected) refuse(`vendor/pgsql/${relative}`, expected, actual)
+    }
   }
 })
 
@@ -201,7 +274,6 @@ step('assembling release/Islamiya1', () => {
   }
   copy(join(ROOT, 'docs', 'START-HERE.html'), 'START-HERE.html')
 
-  const nodeRecord = JSON.parse(readFileSync(join(ROOT, 'vendor', 'node.json'), 'utf8'))
   const pgsqlRecord = JSON.parse(readFileSync(join(ROOT, 'vendor', 'pgsql', 'PGSQL-SOURCE.json'), 'utf8'))
   const appBuild = JSON.parse(readFileSync(join(ROOT, 'app', 'APP-BUILD.json'), 'utf8'))
   const appPackage = JSON.parse(readFileSync(join(ROOT, 'app', 'package.json'), 'utf8'))
@@ -247,15 +319,16 @@ step('assembling release/Islamiya1', () => {
     // The pins this release was built against, so a shipped binary can be traced
     // to the published artefact it came from and not only to a folder.
     pins: {
-      node: { version: nodeRecord.version, zipSha256: nodeRecord.zipSha256, exeSha256: nodeRecord.exeSha256 },
+      node: { version: NODE_PINS.version, zipSha256: NODE_PINS.zipSha256, exeSha256: NODE_PINS.exeSha256 },
       postgres: {
-        version: pgsqlRecord.version,
-        url: pgsqlRecord.url,
-        zipSha256: pgsqlRecord.zipSha256,
-        pinned: pgsqlRecord.pinned,
+        version: POSTGRES_PINS.version,
+        major: POSTGRES_PINS.major,
+        url: POSTGRES_PINS.url,
+        zipSha256: POSTGRES_PINS.zipSha256,
+        pinned: pgsqlRecord.pinned === true,
         source: pgsqlRecord.source,
         from: pgsqlRecord.from,
-        binaries: pgsqlRecord.binaries,
+        binaries: pgsqlRecord.pinned === true ? POSTGRES_PINS.binaries : pgsqlRecord.binaries,
       },
     },
     checksums,
@@ -270,14 +343,14 @@ step('assembling release/Islamiya1', () => {
 })
 
 step('what was copied is what was pinned', () => {
-  const node = JSON.parse(readFileSync(join(ROOT, 'vendor', 'node.json'), 'utf8'))
-  const shipped = sha256File(join(TARGET, 'runtime', 'node.exe'))
-  if (shipped !== node.exeSha256) refuse('runtime/node.exe in the release', node.exeSha256, shipped)
+  const shippedNode = sha256File(join(TARGET, 'runtime', 'node.exe'))
+  if (shippedNode !== NODE_PINS.exeSha256) refuse('runtime/node.exe in the release', NODE_PINS.exeSha256, shippedNode)
 
-  const pgsql = JSON.parse(readFileSync(join(ROOT, 'vendor', 'pgsql', 'PGSQL-SOURCE.json'), 'utf8'))
-  for (const [relative, expected] of Object.entries(pgsql.binaries ?? {})) {
-    const actual = sha256File(join(TARGET, 'pgsql', relative))
-    if (actual !== expected) refuse(`pgsql/${relative} in the release`, expected, actual)
+  const record = JSON.parse(readFileSync(join(ROOT, 'vendor', 'pgsql', 'PGSQL-SOURCE.json'), 'utf8'))
+  const expected = record.pinned === true ? POSTGRES_PINS.binaries : (record.binaries ?? {})
+  for (const [relative, hash] of Object.entries(expected)) {
+    const shipped = sha256File(join(TARGET, 'pgsql', relative))
+    if (shipped !== hash) refuse(`pgsql/${relative} in the release`, hash, shipped)
   }
   console.log('the release binaries are the pinned ones')
 })
