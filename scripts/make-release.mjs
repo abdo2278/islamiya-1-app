@@ -20,7 +20,7 @@
  */
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { NODE_PINS, POSTGRES_PINS } from './lib/pins.mjs'
@@ -83,8 +83,15 @@ step('the app build', () => {
   // Copied every time, not only when it is missing: a leftover app\dist from an
   // older build is exactly how a release ships code that is not the app's.
   if (!skipSync) {
+    // --app-repo and --build belong to sync-app, so they are passed through.
+    const forwarded = []
+    for (const flag of ['--app-repo', '--build']) {
+      const index = process.argv.indexOf(flag)
+      if (index === -1) continue
+      forwarded.push(flag, ...(flag === '--build' ? [] : [process.argv[index + 1]]))
+    }
     try {
-      execFileSync(process.execPath, [join(ROOT, 'scripts', 'sync-app.mjs')], { stdio: 'inherit' })
+      execFileSync(process.execPath, [join(ROOT, 'scripts', 'sync-app.mjs'), ...forwarded], { stdio: 'inherit' })
     } catch {
       // sync-app has already said what is wrong (no app repo, or no build in it).
       console.error('\nThe app build could not be copied. Fix that, or pass --skip-sync if app/ is already the build you mean.')
@@ -175,6 +182,36 @@ step('the binaries are the pinned ones', () => {
       if (actual !== expected) refuse(`vendor/pgsql/${relative}`, expected, actual)
     }
   }
+})
+
+step("the app's production modules", () => {
+  // The sync copies the app's build, not its modules: dist imports fastify, pg,
+  // argon2 and the rest at run time, so a release without them starts and dies.
+  if (skipInstall && existsSync(join(ROOT, 'app', 'node_modules'))) {
+    console.log('kept app/node_modules (--skip-install)')
+  } else {
+    // `ci` and not `install`: the app repo's lockfile decides the versions, so a
+    // release built in March runs what was tested in December.
+    execFileSync(npm, ['ci', '--omit=dev', '--no-audit', '--no-fund'], {
+      cwd: join(ROOT, 'app'),
+      stdio: 'inherit',
+    })
+  }
+
+  const modules = join(ROOT, 'app', 'node_modules')
+  const installed = existsSync(modules) ? readdirSync(modules).filter((name) => !name.startsWith('.')).length : 0
+  if (installed === 0) {
+    console.error('app/node_modules is missing or empty: the release would start and then fail on a missing module.')
+    console.error('Check that the app repo has a package-lock.json, then run this again without --skip-install.')
+    process.exit(1)
+  }
+  for (const needed of ['fastify', 'pg', 'argon2']) {
+    if (!existsSync(join(modules, needed))) {
+      console.error(`app/node_modules is missing ${needed}: the release would start and then fail.`)
+      process.exit(1)
+    }
+  }
+  console.log(`app/node_modules: ${installed} packages, with fastify, pg and argon2 present`)
 })
 
 step('assembling release/Islamiya1', () => {
