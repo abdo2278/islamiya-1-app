@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>الإسلامية 1 — دليل التشغيل</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 0 0 60px; font-family: "Segoe UI", Tahoma, Arial, sans-serif; background: #f3f5f7; color: #0a2233; line-height: 1.85; }
+  .wrap { max-width: 860px; margin: 0 auto; padding: 0 18px; }
+  header { background: #0a2233; color: #fff; padding: 30px 0 26px; margin-bottom: 26px; }
+  header h1 { margin: 0 0 6px; font-size: 26px; }
+  header p { margin: 0; color: #c8d4de; font-size: 15px; }
+  h2 { font-size: 20px; margin: 34px 0 10px; padding-top: 12px; border-top: 2px solid #c9a227; }
+  h3 { font-size: 16px; margin: 20px 0 6px; }
+  p, li { font-size: 15px; }
+  ol, ul { padding-right: 22px; }
+  li { margin: 6px 0; }
+  code, .path { background: #e8edf1; padding: 1px 6px; border-radius: 5px; font-family: Consolas, monospace; direction: ltr; display: inline-block; }
+  pre { background: #0a2233; color: #d8e2ea; padding: 14px 16px; border-radius: 10px; direction: ltr; text-align: left; overflow: auto; font-size: 13px; }
+  .box { background: #fff; border: 1px solid #dfe5ea; border-radius: 12px; padding: 16px 20px; margin: 16px 0; }
+  .warn { background: #fff7e6; border-color: #f0d9a8; }
+  .bad { background: #fdecec; border-color: #f3c2c2; }
+  .good { background: #eaf6ee; border-color: #bfe3cb; }
+  table { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid #dfe5ea; border-radius: 10px; overflow: hidden; font-size: 14px; }
+  th, td { padding: 9px 12px; border-bottom: 1px solid #eef2f5; text-align: right; }
+  th { background: #f7f9fb; }
+  .muted { color: #5b6b78; font-size: 13.5px; }
+  .toc { background: #fff; border: 1px solid #dfe5ea; border-radius: 12px; padding: 14px 20px; }
+  .toc a { color: #0a2233; }
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <h1>الإسلامية 1 — دليل التشغيل</h1>
+    <p>البرنامج كامل في فولدر واحد: قاعدة البيانات جواه، وبيشتغل بدوسة واحدة، ومش محتاج تركيب ولا صلاحيات أدمن.</p>
+  </div>
+</header>
+
+<div class="wrap">
+
+  <div class="toc">
+    <strong>المحتويات</strong>
+    <ol>
+      <li><a href="#what">الفولدر ده فيه إيه</a></li>
+      <li><a href="#host">أول تشغيل على الجهاز اللي هيشيل البرنامج</a></li>
+      <li><a href="#clients">الأجهزة التانية (قراءة فقط)</a></li>
+      <li><a href="#startstop">التشغيل والإيقاف</a></li>
+      <li><a href="#status">صفحة الحالة</a></li>
+      <li><a href="#backup">النسخ الاحتياطي</a></li>
+      <li><a href="#update">تحديث البرنامج بعدين</a></li>
+      <li><a href="#move">نقل البرنامج لجهاز تاني</a></li>
+      <li><a href="#problems">لو حصلت مشكلة</a></li>
+    </ol>
+  </div>
+
+  <h2 id="what">١. الفولدر ده فيه إيه</h2>
+  <table>
+    <tr><th>المسار</th><th>إيه ده</th></tr>
+    <tr><td class="path">Start-Islamiya1.vbs</td><td>تشغيل البرنامج. ده اللي هتدوس عليه.</td></tr>
+    <tr><td class="path">Stop-Islamiya1.vbs</td><td>إيقاف البرنامج بشكل سليم.</td></tr>
+    <tr><td class="path">app\</td><td>البرنامج نفسه: السيرفر والواجهة.</td></tr>
+    <tr><td class="path">runtime\node.exe</td><td>الـ Node اللي بيشغل البرنامج. متشيلهوش.</td></tr>
+    <tr><td class="path">pgsql\</td><td>PostgreSQL. ده قاعدة البيانات، جوه الفولدر ومش بيتثبت على الجهاز.</td></tr>
+    <tr><td class="path">data\</td><td><strong>كل بياناتك.</strong> بيتعمل أول تشغيل. ده اللي بيتاخد منه الباك أب.</td></tr>
+    <tr><td class="path">config\shaheen.json</td><td>إعدادات الجهاز: المنفذ، باسورد الداتابيز، المفاتيح. بيتعمل أول تشغيل لوحده.</td></tr>
+    <tr><td class="path">var\backups\</td><td>النسخ الاحتياطية اليومية.</td></tr>
+    <tr><td class="path">logs\</td><td>سجلات التشغيل. دي اللي تبعتها لو حصل خطأ.</td></tr>
+    <tr><td class="path">client\Islamiya1.url</td><td>الاختصار الجاهز للأجهزة التانية. بيتحدّث لوحده كل تشغيل.</td></tr>
+    <tr><td class="path">tools\</td><td>سكربتات مساعدة: التشغيل التلقائي، واختصار الأجهزة التانية.</td></tr>
+  </table>
+
+  <div class="box warn">
+    <strong>مهم:</strong> البرنامج لازم يبقى في فولدر عادي زي <span class="path">D:\Islamiya1</span> أو
+    <span class="path">C:\Users\mohamed.ahmed\Islamiya1</span>. متحطوش في
+    <span class="path">C:\Program Files</span>، لأن الكتابة هناك محتاجة صلاحيات أدمن.
+  </div>
+
+  <h2 id="host">٢. أول تشغيل على الجهاز اللي هيشيل البرنامج</h2>
+  <p class="muted">الجهاز ده هو الوحيد اللي فيه قاعدة البيانات وهو الوحيد اللي بيكتب. باقي الأجهزة بتقرأ منه.</p>
+  <ol>
+    <li>فك ضغط النسخة في فولدر من عندك، زي <span class="path">D:\Islamiya1</span>.</li>
+    <li>دوس دبل كليك على <span class="path">Start-Islamiya1.vbs</span>.</li>
+    <li>أول مرة بس: هيفتح المتصفح على شاشة الإعداد. اكتب فيها:
+      <ul>
+        <li>اسم مستخدم الأدمن (سيبها <span class="path">admin</span>) والاسم بالكامل.</li>
+        <li>كلمة مرور، ١٠ حروف على الأقل.</li>
+        <li>المنفذ: سيبها <span class="path">8080</span>.</li>
+        <li>مجلد النسخ الاحتياطي التاني لو عندك شير أو فلاشة (اختياري).</li>
+      </ul>
+    </li>
+    <li>دوس «إعداد وتشغيل البرنامج». استنى من دقيقة لدقيقتين. البرنامج بيعمل قاعدة البيانات والجداول وحسابك لوحده.</li>
+    <li>لو ويندوز سأل: <em>«هل تريد السماح لهذا التطبيق بالاتصال بالشبكات؟»</em> — علّم على
+      <strong>الشبكات الخاصة</strong> ودوس السماح. من غير ده الأجهزة التانية مش هتعرف تفتح البرنامج.</li>
+  </ol>
+  <div class="box good">
+    بعد كده البرنامج بيفتح لوحده كل ما الجهاز يشتغل، ومفيش أي نافذة سودة ولا ترمنال.
+  </div>
+
+  <h2 id="clients">٣. الأجهزة التانية (قراءة فقط)</h2>
+  <p>مفيش أي حاجة تتحمل على الأجهزة دي. بتفتح البرنامج من المتصفح على نفس الشبكة.</p>
+  <ol>
+    <li>على الجهاز التاني، افتح فولدر البرنامج من الشبكة (أو انسخ ملف <span class="path">client\Islamiya1.url</span>).</li>
+    <li>شغّل <span class="path">tools\Client-Shortcut.vbs</span> — بيحط اختصار «Islamiya 1» على الديسكتوب.</li>
+    <li>افتح الاختصار. هيظهر شاشة الدخول.</li>
+    <li>الأدمن يعمل لكل واحد حساب من شاشة <strong>المستخدمون والصلاحيات</strong>، ودور
+      <strong>viewer</strong> — ده قراءة فقط، مش بيكتب ولا بيعدل.</li>
+  </ol>
+  <div class="box warn">
+    لو الاختصار مفتحش: اتأكد إن الجهازين على نفس الشبكة، وإن الجهاز الأول شغال، وإن جدار الحماية
+    سامح البرنامج (خطوة ٥ فوق). عنوان الجهاز الأول بيظهر في صفحة الحالة، ولو اتغير (شبكة بتدي عناوين
+    متغيرة) شغّل <span class="path">tools\Client-Shortcut.vbs</span> تاني على كل جهاز.
+  </div>
+
+  <h2 id="startstop">٤. التشغيل والإيقاف</h2>
+  <table>
+    <tr><th>عايز تعمل إيه</th><th>اعمل إيه</th></tr>
+    <tr><td>تشغيل</td><td>دبل كليك على <span class="path">Start-Islamiya1.vbs</span> (أو افتح الاختصار، بيشغّله لو مش شغال)</td></tr>
+    <tr><td>إيقاف</td><td>دبل كليك على <span class="path">Stop-Islamiya1.vbs</span></td></tr>
+    <tr><td>تشغيل تلقائي مع ويندوز</td><td>بيتعمل أول تشغيل. لو عايز ترجّعه: <span class="path">tools\Add-Autostart.vbs</span></td></tr>
+    <tr><td>منع التشغيل التلقائي</td><td><span class="path">tools\Remove-Autostart.vbs</span></td></tr>
+  </table>
+  <p class="muted">
+    قفل المتصفح مش بيوقف البرنامج. البرنامج بيفضل شغال في الخلفية عشان الأجهزة التانية تقدر تدخل.
+    الإيقاف الحقيقي هو <span class="path">Stop-Islamiya1.vbs</span>.
+  </p>
+
+  <h2 id="status">٥. صفحة الحالة</h2>
+  <p>على الجهاز الأول بس: <span class="path">http://127.0.0.1:8080/status</span> (أو المنفذ اللي اخترته).</p>
+  <p>فيها: البرنامج شغال ولا لأ، عنوانه للأجهزة التانية، مجلد البيانات، آخر أسطر من السجل، وزرار
+    <strong>إعادة تشغيل</strong> و<strong>إيقاف</strong>. لو حصل خطأ، الرسالة بتظهر فوق في الصفحة دي —
+    صوّرها وابعتها.</p>
+
+  <h2 id="backup">٦. النسخ الاحتياطي</h2>
+  <ul>
+    <li>نسخة يومية تلقائية الساعة ٢ بالليل في <span class="path">var\backups\</span>. لو الجهاز كان مقفول
+      الساعة دي، بياخدها أول ما يفتح.</li>
+    <li>لو حددت مجلد تاني في الإعداد (شير أو فلاشة)، النسخة بتتكتب فيه كمان — دي اللي تحميك لو الجهاز
+      نفسه باظ.</li>
+    <li>من شاشة <strong>النسخ الاحتياطي</strong> في البرنامج: تعمل نسخة يدوية، وتعمل «اختبار استرجاع»
+      بيتأكد إن النسخة فعلاً ترجع تفتح.</li>
+  </ul>
+  <div class="box bad">
+    النسخة اللي على نفس الجهاز مش كفاية. لازم يكون في نسخة على شير أو فلاشة، وإلا لو الهارد باظ
+    بتضيع الداتابيز كلها.
+  </div>
+
+  <h2 id="update">٧. تحديث البرنامج بعدين</h2>
+  <ol>
+    <li>إيقاف البرنامج (<span class="path">Stop-Islamiya1.vbs</span>).</li>
+    <li>خد نسخة من <span class="path">config\</span> و<span class="path">data\</span> (أو اعمل باك أب من الشاشة).</li>
+    <li>فك النسخة الجديدة في مكان تاني، وانسخ <span class="path">app\</span> و<span class="path">launcher\</span>
+      بس من الجديدة فوق القديمة.</li>
+    <li>شغّل البرنامج. الجداول الجديدة بتتحدث لوحدها أول تشغيل.</li>
+  </ol>
+  <p class="muted">متمسحش <span class="path">data\</span> ولا <span class="path">config\</span> في التحديث — دول بياناتك وإعداداتك.</p>
+
+  <h2 id="move">٨. نقل البرنامج لجهاز تاني</h2>
+  <ol>
+    <li>إيقاف البرنامج على الجهاز القديم.</li>
+    <li>انسخ الفولدر كله (بعد الإيقاف) على فلاشة أو على الشير.</li>
+    <li>حطه في المكان الجديد بنفس الشكل، وشغّل <span class="path">Start-Islamiya1.vbs</span>.</li>
+  </ol>
+  <p class="muted">
+    المسارات كلها جوه الفولدر، فمفيش حاجة هتتكسر. بس لازم البرنامج يبقى مقفول وقت النسخ: نسخ
+    <span class="path">data\</span> والبرنامج شغال بيطلع نسخة مكسورة.
+  </p>
+
+  <h2 id="problems">٩. لو حصلت مشكلة</h2>
+  <table>
+    <tr><th>اللي بيحصل</th><th>السبب المتوقع والحل</th></tr>
+    <tr>
+      <td>الأجهزة التانية مش بتفتح البرنامج</td>
+      <td>جدار الحماية (خطوة ٥ في أول تشغيل)، أو الجهازين مش على نفس الشبكة، أو عنوان الجهاز الأول
+        اتغير — شوف صفحة الحالة واعمل الاختصار تاني.</td>
+    </tr>
+    <tr>
+      <td>الصفحة بتفتح بيضا أو فاضية</td>
+      <td>افتح صفحة الحالة. لو فيها خطأ، ابعت صورة. السجل الكامل في <span class="path">logs\</span>.</td>
+    </tr>
+    <tr>
+      <td>الطباعة بتقول مفيش متصفح</td>
+      <td>الطباعة محتاجة Edge أو Chrome. Edge موجود على ويندوز 10 و11 افتراضياً. لو متشال، نزّل Edge.</td>
+    </tr>
+    <tr>
+      <td>«البرنامج مش شغال» لما تدوس إيقاف</td>
+      <td>البرنامج أصلاً واقف. دوس تشغيل.</td>
+    </tr>
+    <tr>
+      <td>نسيت كلمة مرور الأدمن</td>
+      <td>لو في أدمن تاني، يدخل ويعمل واحد جديد من شاشة المستخدمين. لو مفيش، ابعت لي وأنا أعملك
+        سكربت إعادة تعيين.</td>
+    </tr>
+  </table>
+
+  <p class="muted" style="margin-top:34px">
+    الإسلامية 1 — نسخة التشغيل المحلية. الدليل ده جوه الفولدر في <span class="path">docs\START-HERE.html</span>.
+  </p>
+</div>
+</body>
+</html>

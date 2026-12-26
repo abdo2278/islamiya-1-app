@@ -1,0 +1,16 @@
+# The app is built from shaheen-cold-storage and copied in by `npm run sync`.
+# It is never committed here: one source of truth for the code.
+/app/
+
+# Assembled release folder and the zip it becomes.
+/release/
+/dist/
+
+# The big downloads the release needs: Node for Windows, PostgreSQL binaries.
+/vendor/
+
+# Anything a run leaves behind.
+node_modules/
+*.log
+.DS_Store
+Thumbs.db

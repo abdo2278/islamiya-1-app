@@ -1,0 +1,17 @@
+{
+  "name": "islamiya-1-app",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Windows packaging for Al-Islamiya 1 (shaheen-cold-storage): one folder, one double-click, PostgreSQL inside.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "sync": "node scripts/sync-app.mjs",
+    "fetch:node": "node scripts/fetch-node.mjs",
+    "fetch:postgres": "node scripts/fetch-postgres.mjs",
+    "make:release": "node scripts/make-release.mjs",
+    "check": "node scripts/check-launcher.mjs"
+  }
+}

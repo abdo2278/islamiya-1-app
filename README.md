@@ -1,9 +1,123 @@
-# islamiya-1-app
+# Islamiya 1 — Windows packaging
 
-Windows packaging for the Al-Islamiya 1 cold-storage system
-([shaheen-cold-storage](https://github.com/abdo2278/shaheen-cold-storage)):
-one folder on one Windows PC, PostgreSQL inside it, one double-click, no
-installer and no administrator rights.
+The Al-Islamiya cold-storage system (`abdo2278/shaheen-cold-storage`) as one
+folder on one Windows PC: a launcher, PostgreSQL inside it, Node inside it, and
+a shortcut on the other PCs.
 
-The work is on the **`windows-package`** branch. `main` stays at this note until
-the package has been tried on a real Windows PC.
+Nothing is installed. No administrator rights, no Windows service, no Docker, no
+terminal. Double-click `Start-Islamiya1.vbs`, and the program creates its
+database, updates the tables, starts itself, opens the browser, and keeps running
+in the background.
+
+## What this repository is, and is not
+
+It holds the **packaging layer only**: the launcher, the first-run setup page,
+the status page, the shortcut helpers, the build scripts and the Arabic guide.
+
+The application code stays in `shaheen-cold-storage` and is not copied here as
+source. `npm run sync` copies its **build output** (`dist/`, `dist-web/`,
+`package.json`, `package-lock.json`) into `app/` and records the commit it came
+from in `app/APP-BUILD.json`. That is the whole anti-drift mechanism:
+
+- the copy is deleted before it is made, so a file removed in the app repo cannot
+  survive here;
+- every release zip carries `RELEASE.json` with the app commit, so a build can
+  always be traced back to the code that produced it;
+- `npm run sync -- --build` runs the app's own `npm run build` and
+  `npm run build:web` first, so a stale build cannot be packed by accident.
+
+## Build a release
+
+On a Windows machine with Node 22 and npm (the app's native module, argon2, is
+installed for the platform it is built on):
+
+```powershell
+git clone https://github.com/abdo2278/islamiya-1-app
+git clone https://github.com/abdo2278/shaheen-cold-storage
+
+cd shaheen-cold-storage
+npm install
+npm run build
+npm run build:web
+
+cd ..\islamiya-1-app
+npm run sync -- --app-repo ..\shaheen-cold-storage
+npm run fetch:node                      # node.exe for the target PCs (~60 MB)
+npm run fetch:postgres                  # PostgreSQL 17 portable binaries (~390 MB)
+npm run make:release                    # release\Islamiya1\ + the zip
+```
+
+`npm run fetch:postgres -- --from F:\pgsql` copies the portable PostgreSQL 17
+already on the machine instead of downloading it again.
+
+`npm run check` is the smoke test for the launcher's own two servers; it runs on
+any platform and needs no database.
+
+## The release folder
+
+```
+Islamiya1\
+  Start-Islamiya1.vbs        double-click: start (no window)
+  Stop-Islamiya1.vbs         stop the API, then PostgreSQL with -m fast
+  START-HERE.html            the Arabic guide, opens in the browser
+  app\                       built server (dist) + web (dist-web) + prod modules
+  launcher\                  main.js, lib\, pages\ (setup and status pages)
+  runtime\node.exe           Node 22, so the PC installs nothing
+  pgsql\                     PostgreSQL 17 binaries
+  tools\                     Add-Autostart.vbs, Remove-Autostart.vbs, Client-Shortcut.vbs
+  docs\                      START-HERE.html, AR-SETUP.md
+  config\                    written on first run: ports, DB passwords, keys
+  data\                      the PostgreSQL cluster
+  logs\                      launcher.log, api.log, postgres.log
+  client\Islamiya1.url       regenerated on every start with the host's address
+  var\                       uploads and nightly backups
+```
+
+## What the launcher does
+
+1. First run: the setup page in the browser (port, admin account, backup folder),
+   then everything below by itself.
+2. `initdb` into `data\` if the cluster is not there.
+3. Start PostgreSQL on `127.0.0.1` on its own port (5433 unless taken), with the
+   superuser password from the config.
+4. Create `shaheen_owner` (CREATEDB, for the restore drill) and `shaheen_app`,
+   create the database, run `db/migrate.js` and `db/grants.js`.
+5. Create the admin account on a first run.
+6. Start the API on `127.0.0.1`, wait for `/health`, then start the web server.
+7. Write `client\Islamiya1.url`, open the app, and stay in the background.
+
+The web server is the Caddy replacement: it serves `dist-web`, falls back to
+`index.html` for app routes, and proxies `/api` and `/health` to the API with
+`X-Forwarded-For`, so the login rate limit counts PCs rather than the whole
+workshop. The API itself only listens on the loopback address.
+
+The launcher restarts the API if it dies, and gives up loudly (status page, log
+tail) after five restarts in ten minutes instead of looping.
+
+## Choices worth knowing
+
+- **No change to the app.** Everything the launcher needs, the app already
+  reads from its environment: `DATABASE_URL`, `JWT_SECRET`, `PG_DUMP_PATH`,
+  `CHROME_BIN`, `BACKUP_COPY_DIR`. One variable matters and is set explicitly:
+  `COOKIE_SECURE=false`, because the workshop talks plain HTTP on its own network
+  and a Secure cookie would never come back.
+- **Ports are chosen, not typed.** 8080 for the web, 3100 for the API, 5433 for
+  PostgreSQL; if one is busy the next free one is used and the config records it.
+- **Auto-start is per user**: a shortcut in that user's Startup folder, pointing
+  at `wscript.exe Start-Islamiya1.vbs /quiet`. No service, no elevation.
+- **Windows Firewall**: the first start asks whether to allow the program on the
+  network. It must be allowed on private networks, or the other PCs cannot reach
+  it. A non-admin account may not be able to create that rule; IT can.
+- **Shutdown**: `Stop-Islamiya1.vbs` stops the API and then PostgreSQL with
+  `pg_ctl stop -m fast`, which rolls back open transactions and leaves no
+  recovery pass for the next start. A power cut is still safe (PostgreSQL
+  recovers), it is just slower.
+
+## Status
+
+Built and reviewed on Linux; **nothing here has been run on Windows yet**. The
+launcher's web server, proxy and both pages are covered by `npm run check`. The
+Windows-specific parts — `initdb`, `pg_ctl`, the Startup shortcut, the VBS
+helpers, the firewall prompt — are the first thing to try on the workshop PC.
+
+See `docs/AR-SETUP.md` (Arabic) for the operator's guide.

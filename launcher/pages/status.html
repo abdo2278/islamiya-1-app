@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>الإسلامية 1 — حالة البرنامج</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 28px 16px; font-family: "Segoe UI", Tahoma, Arial, sans-serif; background: #f3f5f7; color: #0a2233; }
+  .card { max-width: 760px; margin: 0 auto; background: #fff; border: 1px solid #dfe5ea; border-radius: 14px; padding: 26px; box-shadow: 0 10px 30px rgba(10, 34, 51, .08); }
+  h1 { margin: 0 0 16px; font-size: 22px; }
+  .pill { display: inline-block; padding: 6px 14px; border-radius: 999px; font-weight: 700; font-size: 14px; margin-bottom: 16px; }
+  .pill.ok { background: #e6f5ea; color: #14663a; }
+  .pill.wait { background: #fff5e0; color: #7a5200; }
+  .pill.bad { background: #fdecec; color: #8a1c1c; }
+  .error { background: #fdecec; border: 1px solid #f3c2c2; color: #8a1c1c; padding: 13px 15px; border-radius: 10px; margin-bottom: 18px; white-space: pre-line; line-height: 1.7; }
+  .actions { display: flex; gap: 10px; flex-wrap: wrap; margin: 18px 0 22px; }
+  a.btn, button.btn { padding: 11px 18px; border-radius: 10px; border: 1px solid #c9d3db; background: #fff; color: #0a2233; font: inherit; font-weight: 700; cursor: pointer; text-decoration: none; }
+  a.primary { background: #c9a227; border-color: #c9a227; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  td { padding: 8px 0; border-bottom: 1px solid #eef2f5; vertical-align: top; }
+  td.k { color: #5b6b78; width: 42%; }
+  td.v { direction: ltr; text-align: left; font-family: Consolas, monospace; word-break: break-all; }
+  pre { background: #0a2233; color: #d8e2ea; padding: 14px; border-radius: 10px; overflow: auto; font-size: 12px; direction: ltr; text-align: left; max-height: 320px; }
+  h2 { font-size: 16px; margin: 26px 0 10px; }
+  .hint { font-size: 13px; color: #6b7a87; line-height: 1.7; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>الإسلامية 1 — حالة البرنامج</h1>
+  <div class="pill {{STATE_CLASS}}">{{STATE_TEXT}}</div>
+
+  {{ERROR_BLOCK}}
+
+  <div class="actions">
+    <a class="btn primary" href="{{APP_URL}}" target="_blank">افتح البرنامج</a>
+    <button class="btn" onclick="post('/restart')">إعادة تشغيل</button>
+    <button class="btn" onclick="post('/stop')">إيقاف</button>
+  </div>
+
+  <table>
+    <tr><td class="k">عنوان البرنامج على الجهاز ده</td><td class="v">{{APP_URL}}</td></tr>
+    <tr><td class="k">العنوان للأجهزة التانية على الشبكة</td><td class="v">{{LAN_URLS}}</td></tr>
+    <tr><td class="k">ملف الاختصار الجاهز للأجهزة التانية</td><td class="v">{{CLIENT_FILE}}</td></tr>
+    <tr><td class="k">منفذ قاعدة البيانات (محلي فقط)</td><td class="v">127.0.0.1:{{PG_PORT}}</td></tr>
+    <tr><td class="k">مجلد البيانات</td><td class="v">{{DATA_DIR}}</td></tr>
+    <tr><td class="k">مجلد النسخ الاحتياطي</td><td class="v">{{BACKUP_DIR}}</td></tr>
+    <tr><td class="k">ملف الإعدادات</td><td class="v">{{CONFIG_FILE}}</td></tr>
+  </table>
+
+  <h2>آخر أسطر السجل</h2>
+  <pre>{{LOG_TAIL}}</pre>
+  <p class="hint">
+    لو حصل خطأ: صوّر الشاشة دي وابعتها. السجل الكامل في <span dir="ltr">{{LOG_FILE}}</span> و
+    <span dir="ltr">{{API_LOG_FILE}}</span>.
+  </p>
+</div>
+
+<script>
+  async function post(path) {
+    if (!confirm('متأكد؟')) return
+    const response = await fetch(path, { method: 'POST' })
+    const answer = await response.json().catch(() => ({}))
+    if (answer.error) alert(answer.error)
+    else location.reload()
+  }
+</script>
+</body>
+</html>
