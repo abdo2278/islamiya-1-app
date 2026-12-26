@@ -19,6 +19,7 @@
  */
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
+import { runNpm } from './lib/npm.mjs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -38,12 +39,10 @@ if (!existsSync(join(appRepo, 'package.json'))) {
   process.exit(1)
 }
 
-const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm'
-
 if (build) {
   for (const script of ['build', 'build:web']) {
     console.log(`app repo: npm run ${script}`)
-    execFileSync(npm, ['run', script], { cwd: appRepo, stdio: 'inherit' })
+    runNpm(['run', script], { cwd: appRepo })
   }
 }
 
@@ -83,17 +82,22 @@ for (const entry of ['dist', 'dist-web', 'package.json', 'package-lock.json']) {
   cpSync(from, join(target, entry), { recursive: true })
 }
 
+const appPackage = JSON.parse(readFileSync(join(appRepo, 'package.json'), 'utf8'))
 const manifest = {
   copiedAt: new Date().toISOString(),
   appRepo,
   branch,
   commit,
   uncommittedChanges: dirty,
+  // What this build says it needs, so a release can be compared with the app it
+  // claims to come from without opening the lockfile.
+  appVersion: appPackage.version,
+  dependenciesDeclared: Object.keys(appPackage.dependencies ?? {}).length,
   node: process.version,
 }
 writeFileSync(join(target, 'APP-BUILD.json'), JSON.stringify(manifest, null, 2) + '\n')
 
-const version = JSON.parse(readFileSync(join(appRepo, 'package.json'), 'utf8')).version
+const version = appPackage.version
 console.log(`copied the app build into app/ (version ${version}, commit ${commit ?? 'unknown'}${dirty ? ', WITH UNCOMMITTED CHANGES' : ''})`)
 if (dirty) {
   console.warn('The app repo has uncommitted changes: this release cannot be traced to a commit.')

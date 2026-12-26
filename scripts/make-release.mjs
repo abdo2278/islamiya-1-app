@@ -24,6 +24,7 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, write
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { NODE_PINS, POSTGRES_PINS } from './lib/pins.mjs'
+import { runNpm } from './lib/npm.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const RELEASE_ROOT = join(ROOT, 'release')
@@ -36,8 +37,6 @@ const allowDirty = process.argv.includes('--allow-dirty')
 const allowUnknown = process.argv.includes('--allow-unknown')
 const allowUnpinnedPostgres = process.argv.includes('--allow-unpinned-postgres')
 const skipSync = process.argv.includes('--skip-sync')
-
-const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm'
 
 function step(name, run) {
   console.log(`\n== ${name}`)
@@ -191,11 +190,10 @@ step("the app's production modules", () => {
     console.log('kept app/node_modules (--skip-install)')
   } else {
     // `ci` and not `install`: the app repo's lockfile decides the versions, so a
-    // release built in March runs what was tested in December.
-    execFileSync(npm, ['ci', '--omit=dev', '--no-audit', '--no-fund'], {
-      cwd: join(ROOT, 'app'),
-      stdio: 'inherit',
-    })
+    // release built in March runs what was tested in December. runNpm runs the
+    // CLI through node, because a bare execFileSync of npm.cmd is EINVAL on
+    // Windows since Node 18.20.
+    runNpm(['ci', '--omit=dev', '--no-audit', '--no-fund'], { cwd: join(ROOT, 'app') })
   }
 
   const modules = join(ROOT, 'app', 'node_modules')
@@ -211,7 +209,12 @@ step("the app's production modules", () => {
       process.exit(1)
     }
   }
-  console.log(`app/node_modules: ${installed} packages, with fastify, pg and argon2 present`)
+  const declared = Object.keys(JSON.parse(readFileSync(join(ROOT, 'app', 'package.json'), 'utf8')).dependencies ?? {}).length
+  const commit = JSON.parse(readFileSync(join(ROOT, 'app', 'APP-BUILD.json'), 'utf8')).commit
+  console.log(
+    `app/node_modules: ${installed} packages installed, ${declared} declared by the app, ` +
+      `fastify/pg/argon2 present — app commit ${commit ?? 'unknown'}`,
+  )
 })
 
 step('assembling release/Islamiya1', () => {
@@ -282,8 +285,13 @@ step('assembling release/Islamiya1', () => {
     app: {
       version: appPackage.version,
       commit: appBuild.commit,
+      branch: appBuild.branch ?? null,
       uncommittedChanges: appBuild.uncommittedChanges,
       copiedAt: appBuild.copiedAt,
+      dependenciesDeclared: appBuild.dependenciesDeclared ?? null,
+      packagesInstalled: existsSync(join(TARGET, 'app', 'node_modules'))
+        ? readdirSync(join(TARGET, 'app', 'node_modules')).filter((name) => !name.startsWith('.')).length
+        : 0,
     },
     packaging: { version: packaging.version, ...packagingState() },
     runtime: { node: nodeVersion ?? 'not checked (built on a non-Windows machine)', nodeExeBytes: readFileSync(join(ROOT, 'vendor', 'node.exe')).length },
@@ -312,6 +320,24 @@ step('assembling release/Islamiya1', () => {
       .map(([file, hash]) => `${hash}  ${file}`)
       .join('\n') + '\n',
   )
+})
+
+step('the release has its production modules', () => {
+  // The copy is what ships, so the copy is what is checked: app/node_modules
+  // being right says nothing about what made it into release\Islamiya1\app.
+  const modules = join(TARGET, 'app', 'node_modules')
+  const installed = existsSync(modules) ? readdirSync(modules).filter((name) => !name.startsWith('.')).length : 0
+  if (installed === 0) {
+    console.error('release/Islamiya1/app/node_modules is missing or empty: this release would start and then fail.')
+    process.exit(1)
+  }
+  for (const needed of ['fastify', 'pg', 'argon2']) {
+    if (!existsSync(join(modules, needed))) {
+      console.error(`release/Islamiya1/app/node_modules is missing ${needed}: this release would fail on the first request.`)
+      process.exit(1)
+    }
+  }
+  console.log(`release/Islamiya1/app/node_modules: ${installed} packages, with fastify, pg and argon2 present`)
 })
 
 step('what was copied is what was pinned', () => {
