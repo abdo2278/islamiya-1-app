@@ -100,9 +100,20 @@
 
   <h2 id="clients">٣. الأجهزة التانية (قراءة فقط)</h2>
   <p>مفيش أي حاجة تتحمل على الأجهزة دي. بتفتح البرنامج من المتصفح على نفس الشبكة.</p>
+  <div class="box warn">
+    <strong>اللي بيتحط على الشير هو فولدر <span class="path">share</span> وبس.</strong>
+    الفولدر ده فيه حاجتين: اختصار البرنامج وملف صغير بيعمل الاختصار على أي جهاز.
+    <br>
+    <strong>ممنوع تشارك</strong> <span class="path">app\</span> أو <span class="path">config\</span> أو
+    <span class="path">data\</span> أو <span class="path">logs\</span> أو <span class="path">var\</span>:
+    <span class="path">config\shaheen.json</span> فيه باسوردات قاعدة البيانات ومفاتيح الجلسات،
+    و<span class="path">data\</span> هي الداتابيز نفسها. اللي على الشير مش محتاج حاجة منهم.
+  </div>
   <ol>
-    <li>على الجهاز التاني، افتح فولدر البرنامج من الشبكة (أو انسخ ملف <span class="path">client\Islamiya1.url</span>).</li>
-    <li>شغّل <span class="path">tools\Client-Shortcut.vbs</span> — بيحط اختصار «Islamiya 1» على الديسكتوب.</li>
+    <li>على الجهاز الأول: شارك فولدر <span class="path">share</span> من خصائص الفولدر (Sharing)، أو انسخ
+      اللي جواه على شير موجود عندك.</li>
+    <li>على الجهاز التاني، افتح الفولدر المشترك وشغّل <span class="path">Client-Shortcut.vbs</span> —
+      بيحط اختصار «Islamiya 1» على الديسكتوب.</li>
     <li>افتح الاختصار. هيظهر شاشة الدخول.</li>
     <li>الأدمن يعمل لكل واحد حساب من شاشة <strong>المستخدمون والصلاحيات</strong>، ودور
       <strong>viewer</strong> — ده قراءة فقط، مش بيكتب ولا بيعدل.</li>
@@ -118,7 +129,9 @@
     <tr><th>عايز تعمل إيه</th><th>اعمل إيه</th></tr>
     <tr><td>تشغيل</td><td>دبل كليك على <span class="path">Start-Islamiya1.vbs</span> (أو افتح الاختصار، بيشغّله لو مش شغال)</td></tr>
     <tr><td>إيقاف</td><td>دبل كليك على <span class="path">Stop-Islamiya1.vbs</span></td></tr>
-    <tr><td>تشغيل تلقائي مع ويندوز</td><td>بيتعمل أول تشغيل. لو عايز ترجّعه: <span class="path">tools\Add-Autostart.vbs</span></td></tr>
+    <tr><td>تشغيل تلقائي مع ويندوز</td><td>بيتعمل أول تشغيل: اختصار في مجلد Startup بتاع المستخدم ده، بيشتغل
+      لما المستخدم ده يسجّل دخول (مش قبل كده — الجهاز لازم يكون مفتوح ومحدش داخل). ترجّعه بـ
+      <span class="path">tools\Add-Autostart.vbs</span></td></tr>
     <tr><td>منع التشغيل التلقائي</td><td><span class="path">tools\Remove-Autostart.vbs</span></td></tr>
   </table>
   <p class="muted">
@@ -140,7 +153,9 @@
   <h2 id="backup">٦. النسخ الاحتياطي</h2>
   <ul>
     <li>نسخة يومية تلقائية الساعة ٢ بالليل في <span class="path">var\backups\</span>. لو الجهاز كان مقفول
-      الساعة دي، بياخدها أول ما يفتح.</li>
+      الساعة دي، بياخدها أول ما يفتح. النسخة دي فيها الداتابيز بس.</li>
+    <li>مهم: <span class="path">config\shaheen.json</span> مش جوه النسخة اليومية، وهو اللي فيه باسورد
+      قاعدة البيانات. خد منه نسخة مع أول تركيب واحتفظ بيها بره الجهاز.</li>
     <li>لو حددت مجلد تاني في الإعداد (شير أو فلاشة)، النسخة بتتكتب فيه كمان — دي اللي تحميك لو الجهاز
       نفسه باظ.</li>
     <li>من شاشة <strong>النسخ الاحتياطي</strong> في البرنامج: تعمل نسخة يدوية، وتعمل «اختبار استرجاع»
@@ -154,12 +169,17 @@
   <h2 id="update">٧. تحديث البرنامج بعدين</h2>
   <ol>
     <li>إيقاف البرنامج (<span class="path">Stop-Islamiya1.vbs</span>).</li>
-    <li>خد نسخة من <span class="path">config\</span> و<span class="path">data\</span> (أو اعمل باك أب من الشاشة).</li>
-    <li>فك النسخة الجديدة في مكان تاني، وانسخ <span class="path">app\</span> و<span class="path">launcher\</span>
-      بس من الجديدة فوق القديمة.</li>
+    <li>خد نسخة من <span class="path">config\</span> و<span class="path">data\</span> (أو باك أب من الشاشة).</li>
+    <li>فك النسخة الجديدة في فولدر تاني خالص، وشغّلها هناك مرة على بيانات فاضية لو عايز تتأكد منها.</li>
+    <li>في الفولدر القديم: امسح <span class="path">app\</span> و<span class="path">launcher\</span>
+      و<span class="path">runtime\</span> و<span class="path">pgsql\</span>، وانسخ الأربعة من النسخة الجديدة.</li>
     <li>شغّل البرنامج. الجداول الجديدة بتتحدث لوحدها أول تشغيل.</li>
   </ol>
-  <p class="muted">متمسحش <span class="path">data\</span> ولا <span class="path">config\</span> في التحديث — دول بياناتك وإعداداتك.</p>
+  <p class="muted">
+    متمسحش <span class="path">data\</span> ولا <span class="path">config\</span>، ومتنسخش من النسخة الجديدة
+    فوقهم — دول بياناتك وباسورداتك. لو النسخة الجديدة فيها إصدار PostgreSQL أحدث، غيّر
+    <span class="path">pgsql\</span> كمان، بس مش وانت شغّال.
+  </p>
 
   <h2 id="move">٨. نقل البرنامج لجهاز تاني</h2>
   <ol>

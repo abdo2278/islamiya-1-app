@@ -91,7 +91,7 @@ export async function startCluster({ root, dataDir, port, logFile, log }) {
 
   if (await clusterRunning({ root, dataDir })) {
     log.info('postgres already running')
-    return
+    return false
   }
 
   log.info(`starting postgres on 127.0.0.1:${port}`)
@@ -108,7 +108,7 @@ export async function startCluster({ root, dataDir, port, logFile, log }) {
     const ready = await run(pgIsReady, ['-h', '127.0.0.1', '-p', String(port)], { timeoutMs: 10_000 })
     if (ready.code === 0) {
       log.info('postgres is accepting connections')
-      return
+      return true
     }
     await new Promise((resolve) => setTimeout(resolve, 500))
   }

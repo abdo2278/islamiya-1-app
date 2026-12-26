@@ -14,9 +14,12 @@ Dim fso, shell, tools, root, source, target, url, stream
 Set fso = CreateObject("Scripting.FileSystemObject")
 Set shell = CreateObject("WScript.Shell")
 
-tools = fso.GetParentFolderName(WScript.ScriptFullName)
-root = fso.GetParentFolderName(tools)
-source = root & "\client\Islamiya1.url"
+here = fso.GetParentFolderName(WScript.ScriptFullName)
+root = fso.GetParentFolderName(here)
+' The shortcut sits beside this file when the share folder is the one shared;
+' fall back to the host's client folder for a copy run from the whole package.
+source = here & "\Islamiya1.url"
+If Not fso.FileExists(source) Then source = root & "\client\Islamiya1.url"
 target = shell.SpecialFolders("Desktop") & "\Islamiya 1.url"
 
 If WScript.Arguments.Count > 0 Then

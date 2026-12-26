@@ -19,6 +19,7 @@
  * or pass --all to do the three of them here.
  */
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -30,12 +31,28 @@ const TARGET = join(RELEASE_ROOT, 'Islamiya1')
 const all = process.argv.includes('--all')
 const zip = !process.argv.includes('--no-zip')
 const skipInstall = process.argv.includes('--skip-install')
+const allowDirty = process.argv.includes('--allow-dirty')
+const allowUnknown = process.argv.includes('--allow-unknown')
 
 const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm'
 
 function step(name, run) {
   console.log(`\n== ${name}`)
   run()
+}
+
+/** The packaging repo's own commit, so a release names both halves. */
+function packagingState() {
+  try {
+    const git = (args) => execFileSync('git', args, { cwd: ROOT, encoding: 'utf8' }).trim()
+    return {
+      commit: git(['rev-parse', 'HEAD']),
+      branch: git(['rev-parse', '--abbrev-ref', 'HEAD']),
+      dirty: git(['status', '--porcelain']) !== '',
+    }
+  } catch {
+    return { commit: null, branch: null, dirty: null }
+  }
 }
 
 function requireFile(path, hint) {
@@ -68,6 +85,24 @@ step('the PostgreSQL binaries', () => {
     execFileSync(process.execPath, [join(ROOT, 'scripts', 'fetch-postgres.mjs')], { stdio: 'inherit' })
   }
   requireFile(join(ROOT, 'vendor', 'pgsql', 'bin', 'pg_ctl.exe'), 'Run `npm run fetch:postgres`.')
+})
+
+step('the app tree is one identifiable commit', () => {
+  const manifest = JSON.parse(readFileSync(join(ROOT, 'app', 'APP-BUILD.json'), 'utf8'))
+  if (manifest.commit === null || manifest.commit === undefined) {
+    if (!allowUnknown) {
+      console.error('The app build does not come from a commit (app/APP-BUILD.json has no commit).')
+      console.error('Build the app from a git clone, or pass --allow-unknown if you know what you are shipping.')
+      process.exit(1)
+    }
+    console.warn('building from an app tree that is not a commit (--allow-unknown)')
+  }
+  if (manifest.uncommittedChanges === true && !allowDirty) {
+    console.error(`The app tree had uncommitted changes when it was copied (${manifest.appRepo}).`)
+    console.error('A release has to be reproducible: commit them, or pass --allow-dirty to ship them anyway.')
+    process.exit(1)
+  }
+  console.log(`app commit ${manifest.commit ?? 'unknown'}${manifest.uncommittedChanges ? ' (WITH UNCOMMITTED CHANGES)' : ''}`)
 })
 
 step("the app's production modules", () => {
@@ -105,6 +140,10 @@ step('assembling release/Islamiya1', () => {
   copy(join(ROOT, 'vendor', 'pgsql'), 'pgsql')
 
   mkdirSync(join(TARGET, 'tools'), { recursive: true })
+  // The one folder that may be put on a share: a shortcut and the helper that
+  // puts it on a desktop. No app, no config, no data, nothing to leak.
+  mkdirSync(join(TARGET, 'share'), { recursive: true })
+  copy(join(ROOT, 'win', 'Client-Shortcut.vbs'), join('share', 'Client-Shortcut.vbs'))
   for (const file of ['Add-Autostart.vbs', 'Remove-Autostart.vbs', 'Client-Shortcut.vbs']) {
     copy(join(ROOT, 'win', file), join('tools', file))
   }
@@ -115,19 +154,53 @@ step('assembling release/Islamiya1', () => {
 
   const appBuild = JSON.parse(readFileSync(join(ROOT, 'app', 'APP-BUILD.json'), 'utf8'))
   const appPackage = JSON.parse(readFileSync(join(ROOT, 'app', 'package.json'), 'utf8'))
+  const packaging = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
+
+  // What this release is made of, file by file. The point is that somebody
+  // holding the zip can say "these bytes are those bytes" without trusting the
+  // folder it came from, and that two builds of the same commit can be compared.
+  const checksums = {}
+  for (const relative of [
+    'app/APP-BUILD.json',
+    'app/dist/server.js',
+    'app/dist-web/index.html',
+    'runtime/node.exe',
+    'pgsql/bin/pg_ctl.exe',
+    'pgsql/bin/initdb.exe',
+  ]) {
+    const file = join(TARGET, relative)
+    if (existsSync(file)) checksums[relative] = createHash('sha256').update(readFileSync(file)).digest('hex')
+  }
+
+  // The runtime that ships has to be the one the app was written for.
+  let nodeVersion = null
+  if (process.platform === 'win32') {
+    nodeVersion = execFileSync(join(TARGET, 'runtime', 'node.exe'), ['-v'], { encoding: 'utf8' }).trim()
+    if (!nodeVersion.startsWith('v22.')) {
+      console.error(`runtime/node.exe is ${nodeVersion}; the app needs Node 22.`)
+      process.exit(1)
+    }
+  }
+
+  const release = {
+    builtAt: new Date().toISOString(),
+    app: {
+      version: appPackage.version,
+      commit: appBuild.commit,
+      uncommittedChanges: appBuild.uncommittedChanges,
+      copiedAt: appBuild.copiedAt,
+    },
+    packaging: { version: packaging.version, ...packagingState() },
+    runtime: { node: nodeVersion ?? 'not checked (built on a non-Windows machine)', nodeExeBytes: readFileSync(join(ROOT, 'vendor', 'node.exe')).length },
+    postgres: '17 (portable binaries from postgresql.org)',
+    checksums,
+  }
+  writeFileSync(join(TARGET, 'RELEASE.json'), JSON.stringify(release, null, 2) + '\n')
   writeFileSync(
-    join(TARGET, 'RELEASE.json'),
-    JSON.stringify(
-      {
-        builtAt: new Date().toISOString(),
-        app: { version: appPackage.version, commit: appBuild.commit, uncommittedChanges: appBuild.uncommittedChanges },
-        packaging: JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).version,
-        nodeExeBytes: readFileSync(join(ROOT, 'vendor', 'node.exe')).length,
-        postgres: '17 (portable binaries from postgresql.org)',
-      },
-      null,
-      2,
-    ) + '\n',
+    join(TARGET, 'CHECKSUMS.txt'),
+    Object.entries(checksums)
+      .map(([file, hash]) => `${hash}  ${file}`)
+      .join('\n') + '\n',
   )
 })
 

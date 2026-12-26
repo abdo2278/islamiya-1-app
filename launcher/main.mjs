@@ -27,6 +27,7 @@ import { appendFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'no
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { ensureAdmin } from './lib/admin.mjs'
 import { controlPortPath, readConfig, writeConfig } from './lib/config.mjs'
 import { createControlServer } from './lib/control.mjs'
 import { makeLogger } from './lib/log.mjs'
@@ -37,11 +38,10 @@ import {
   ensureRolesAndDatabase,
   initCluster,
   pgBinaries,
-  sql,
   startCluster,
   stopCluster,
 } from './lib/postgres.mjs'
-import { run, tailOf } from './lib/proc.mjs'
+import { run, stopTree, tailOf } from './lib/proc.mjs'
 import { createWebServer } from './lib/web.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -53,6 +53,7 @@ const PATHS = {
   logs: join(ROOT, 'logs'),
   run: join(ROOT, 'run'),
   client: join(ROOT, 'client'),
+  share: join(ROOT, 'share'),
   config: join(ROOT, 'config', 'shaheen.json'),
   apiLog: join(ROOT, 'logs', 'api.log'),
   postgresLog: join(ROOT, 'logs', 'postgres.log'),
@@ -84,6 +85,8 @@ let controlServer = null
 let webServer = null
 let apiChild = null
 let stopping = false
+/** True when this run started PostgreSQL, so a failed start can put it back. */
+let startedPostgres = false
 let restartingApi = false
 let apiRestarts = []
 
@@ -252,10 +255,8 @@ function superviseApi() {
 
 async function restartApi() {
   restartingApi = true
-  if (apiChild !== null) {
-    apiChild.kill()
-    await new Promise((resolve) => setTimeout(resolve, 1500))
-  }
+  await stopTree(apiChild, { log })
+  apiChild = null
   restartingApi = false
   startApi()
   const up = await waitForUrl(`http://127.0.0.1:${config.app.apiPort}/health`, 60_000)
@@ -265,7 +266,7 @@ async function restartApi() {
 // -------------------------------------------------------------------- the run
 
 function ensureFolders() {
-  for (const dir of [PATHS.data, PATHS.logs, PATHS.run, PATHS.client, join(ROOT, 'var', 'uploads'), join(ROOT, 'var', 'backups')]) {
+  for (const dir of [PATHS.data, PATHS.logs, PATHS.run, PATHS.client, PATHS.share, join(ROOT, 'var', 'uploads'), join(ROOT, 'var', 'backups')]) {
     mkdirSync(dir, { recursive: true })
   }
 }
@@ -286,57 +287,90 @@ async function boot() {
   state.pgPort = config.database.port
   state.backupDir = config.backup.copyDir || join(ROOT, 'var', 'backups')
 
-  checkPackage()
+  try {
+    checkPackage()
 
-  await initCluster({
-    root: ROOT,
-    dataDir: PATHS.data,
-    password: config.database.superuserPassword,
-    logFile: PATHS.postgresLog,
-    log,
-  })
-  await startCluster({
-    root: ROOT,
-    dataDir: PATHS.data,
-    port: config.database.port,
-    logFile: PATHS.postgresLog,
-    log,
-  })
+    await initCluster({
+      root: ROOT,
+      dataDir: PATHS.data,
+      password: config.database.superuserPassword,
+      logFile: PATHS.postgresLog,
+      log,
+    })
+    startedPostgres = await startCluster({
+      root: ROOT,
+      dataDir: PATHS.data,
+      port: config.database.port,
+      logFile: PATHS.postgresLog,
+      log,
+    })
 
-  setState('working', 'جاري تجهيز قاعدة البيانات…', 'wait')
-  await ensureRolesAndDatabase({
-    root: ROOT,
-    port: config.database.port,
-    superuser: config.database.superuser,
-    superuserPassword: config.database.superuserPassword,
-    database: config.database.database,
-    ownerPassword: config.database.ownerPassword,
-    appPassword: config.database.appPassword,
-    logFile: log.file,
-    log,
-  })
+    setState('working', 'جاري تجهيز قاعدة البيانات…', 'wait')
+    await ensureRolesAndDatabase({
+      root: ROOT,
+      port: config.database.port,
+      superuser: config.database.superuser,
+      superuserPassword: config.database.superuserPassword,
+      database: config.database.database,
+      ownerPassword: config.database.ownerPassword,
+      appPassword: config.database.appPassword,
+      logFile: log.file,
+      log,
+    })
 
-  setState('working', 'جاري تحديث الجداول…', 'wait')
-  await runAppScript('db/migrate.js')
-  await runAppScript('db/grants.js')
+    setState('working', 'جاري تحديث الجداول…', 'wait')
+    await runAppScript('db/migrate.js')
+    await runAppScript('db/grants.js')
 
-  if (config.admin !== undefined && config.admin.pending === true) {
-    setState('working', 'جاري إنشاء حساب الأدمن…', 'wait')
-    await createAdmin()
+    if (config.admin !== undefined && config.admin.pending === true) {
+      setState('working', 'جاري إنشاء حساب الأدمن…', 'wait')
+      await createAdmin()
+    }
+
+    setState('working', 'جاري تشغيل البرنامج…', 'wait')
+    startApi()
+    const up = await waitForUrl(`http://127.0.0.1:${config.app.apiPort}/health`, 120_000)
+    if (!up) throw new Error('البرنامج مش بيرد على /health. شوف logs\\api.log.')
+
+    await startWeb()
+
+    state.appUrl = `http://127.0.0.1:${config.app.port}/`
+    state.lanUrls = lanAddresses().map((entry) => `http://${entry.address}:${config.app.port}/`)
+    writeClientShortcut()
+    setState('running', 'شغال', 'ok')
+    log.info(`ready: ${state.appUrl}  (network: ${state.lanUrls.join(', ') || 'none'})`)
+    } catch (error) {
+      // Nothing half-started is left behind: no PostgreSQL we started, no API, no
+      // port still held. The next attempt then starts from a clean machine.
+      await teardown('the start failed')
+      throw error
+    }
   }
 
-  setState('working', 'جاري تشغيل البرنامج…', 'wait')
-  startApi()
-  const up = await waitForUrl(`http://127.0.0.1:${config.app.apiPort}/health`, 120_000)
-  if (!up) throw new Error('البرنامج مش بيرد على /health. شوف logs\\api.log.')
-
-  startWeb()
-
-  state.appUrl = `http://127.0.0.1:${config.app.port}/`
-  state.lanUrls = lanAddresses().map((entry) => `http://${entry.address}:${config.app.port}/`)
-  writeClientShortcut()
-  setState('running', 'شغال', 'ok')
-  log.info(`ready: ${state.appUrl}  (network: ${state.lanUrls.join(', ') || 'none'})`)
+  /**
+   * Undoes what this run started, in the order that leaves no orphan.
+   *
+   * Only what this run started: a PostgreSQL that was already running before the
+   * launcher came up belongs to whoever started it, and stopping it here would
+   * turn a failed start into an outage.
+   */
+  async function teardown(reason) {
+    log.warn(`tearing down what this run started (${reason})`)
+    await stopTree(apiChild, { log })
+    apiChild = null
+    if (webServer !== null) {
+      const server = webServer
+      webServer = null
+      await new Promise((resolve) => server.close(resolve))
+    }
+    if (startedPostgres) {
+      try {
+        await stopCluster({ root: ROOT, dataDir: PATHS.data, log })
+    } catch (error) {
+      log.warn(`postgres did not stop during teardown: ${error.message}`)
+    }
+    startedPostgres = false
+  }
 }
 
 /**
@@ -348,36 +382,41 @@ async function boot() {
  * through the owner role, and only on a first run.
  */
 async function createAdmin() {
-  const { username, fullName, password } = config.admin
-  try {
-    await runAppScript('db/create-admin.js', ['--username', username, '--name', fullName, '--password', password])
-  } catch (error) {
-    // A first run that died after the account was made would otherwise be stuck
-    // for ever: the account exists, so creating it again refuses. Keep it and
-    // carry on; the password is the one written in the config file.
-    if (!String(error.message).includes('already exists')) throw error
-    log.warn(`the admin account ${username} already existed; kept it as it is`)
-  }
-  await sql({
-    root: ROOT,
-    port: config.database.port,
-    user: config.database.superuser,
-    password: config.database.superuserPassword,
-    database: config.database.database,
-    statements: `UPDATE users SET must_change_password = false WHERE username = '${username}';`,
+  await ensureAdmin({
+    appDir: PATHS.app,
+    connection: {
+      root: ROOT,
+      port: config.database.port,
+      user: config.database.superuser,
+      password: config.database.superuserPassword,
+      database: config.database.database,
+    },
+    env: apiEnv(),
+    admin: config.admin,
     logFile: log.file,
+    log,
   })
-  config.admin = { username, fullName }
+  // The password is not kept anywhere after this: the account holds a hash.
+  config.admin = { username: config.admin.username, fullName: config.admin.fullName }
   writeConfig(ROOT, config)
-  log.info(`admin account ${username} created`)
 }
 
 function startWeb() {
-  if (webServer !== null) return
-  webServer = createWebServer({ webRoot: PATHS.web, apiPort: config.app.apiPort, log })
-  webServer.on('error', (error) => fail(`الواجهة مش قادرة تفتح على المنفذ ${config.app.port}: ${error.message}`))
-  webServer.listen(config.app.port, '0.0.0.0', () => {
-    log.info(`web server on 0.0.0.0:${config.app.port}`)
+  if (webServer !== null) return Promise.resolve()
+  return new Promise((resolve, reject) => {
+    const server = createWebServer({ webRoot: PATHS.web, apiPort: config.app.apiPort, log })
+    server.once('error', (error) => {
+      // A port that was free at first run can be taken later by something else.
+      // Until the port is held, the program is not running, whatever the page
+      // said a second ago.
+      webServer = null
+      reject(new Error(`الواجهة مش قادرة تفتح على المنفذ ${config.app.port}: ${error.message}`))
+    })
+    server.listen(config.app.port, '0.0.0.0', () => {
+      webServer = server
+      log.info(`web server on 0.0.0.0:${config.app.port}`)
+      resolve()
+    })
   })
 }
 
@@ -391,9 +430,22 @@ function startWeb() {
  */
 function writeClientShortcut() {
   const url = state.lanUrls[0] ?? state.appUrl
-  const file = join(PATHS.client, 'Islamiya1.url')
-  writeFileSync(file, `[InternetShortcut]\r\nURL=${url}\r\n`, 'utf8')
-  state.clientFile = file
+  const body = `[InternetShortcut]\r\nURL=${url}\r\n`
+  // Three places, all of them just a shortcut: the folder inside the package
+  // that is meant to be shared, the local client folder, and the share named in
+  // the config if there is one. None of them is the app, the config or the data.
+  const folders = [PATHS.share, PATHS.client, config.shareDir].filter(
+    (folder) => typeof folder === 'string' && folder !== '',
+  )
+  state.clientFile = join(folders[0], 'Islamiya1.url')
+  for (const folder of folders) {
+    try {
+      mkdirSync(folder, { recursive: true })
+      writeFileSync(join(folder, 'Islamiya1.url'), body, 'utf8')
+    } catch (error) {
+      log.warn(`could not write the client shortcut to ${folder}: ${error.message}`)
+    }
+  }
 }
 
 async function shutdown(reason) {
@@ -402,11 +454,13 @@ async function shutdown(reason) {
   setState('stopping', 'جاري الإيقاف…', 'wait')
   log.info(`stopping (${reason})`)
 
-  if (apiChild !== null) {
-    apiChild.kill()
-    apiChild = null
+  await stopTree(apiChild, { log })
+  apiChild = null
+  if (webServer !== null) {
+    const server = webServer
+    webServer = null
+    await new Promise((resolve) => server.close(resolve))
   }
-  if (webServer !== null) webServer.close()
 
   try {
     await stopCluster({ root: ROOT, dataDir: PATHS.data, log })
@@ -495,16 +549,16 @@ async function main() {
     }),
     onSetup: async (data) => {
       await applySetup(data)
+      // The settings are written before the first start, and they are kept if
+      // that start fails: the database passwords and the signing keys are in
+      // there, and a cluster that has already been created keeps them. Throwing
+      // the config away would leave a database nobody can open again.
       try {
         await boot()
       } catch (error) {
-        // The setup page keeps the message: it is the screen the person is
-        // looking at, and it is the only place they will read it.
-        config = null
-        rmSync(PATHS.config, { force: true })
-        setState('setup', 'محتاج إعداد أول مرة', 'wait')
-        throw new Error(error.message)
+        fail(error.message)
       }
+      return { next: '/status' }
     },
     onStop: (reason) => shutdown(reason),
     // A restart from a running program only needs the API back. From an error it

@@ -61,12 +61,17 @@ function proxy(req, res, apiPort, log) {
   const headers = { ...req.headers }
   delete headers.connection
   delete headers['keep-alive']
+  // Nothing a client says about itself is passed on. The API trusts this proxy
+  // because it is on the loopback address, so a header a client sent would let
+  // anyone on the LAN choose the address the login rate limit counts.
+  delete headers['x-forwarded-for']
+  delete headers['x-forwarded-proto']
+  delete headers['x-forwarded-host']
+  delete headers.forwarded
   headers.host = `127.0.0.1:${apiPort}`
-  headers['x-forwarded-for'] = headers['x-forwarded-for'] ?? remote
+  headers['x-forwarded-for'] = remote
   headers['x-forwarded-proto'] = 'http'
-  if (headers['x-forwarded-host'] === undefined && req.headers.host !== undefined) {
-    headers['x-forwarded-host'] = req.headers.host
-  }
+  if (req.headers.host !== undefined) headers['x-forwarded-host'] = req.headers.host
 
   const upstream = httpRequest(
     { host: '127.0.0.1', port: apiPort, method: req.method, path: req.url, headers },

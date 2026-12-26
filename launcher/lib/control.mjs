@@ -69,8 +69,8 @@ export function createControlServer({ getState, onSetup, onStop, onRestart, log 
         const data = JSON.parse(await readBody(req))
         const problem = validateSetup(data)
         if (problem !== null) return sendJson(res, 400, { error: problem })
-        await onSetup(data)
-        return sendJson(res, 200, { next: '/status' })
+        const result = await onSetup(data)
+        return sendJson(res, 200, { next: result?.next ?? '/status' })
       }
 
       if (req.method === 'POST' && (url.pathname === '/stop' || url.pathname === '/restart')) {

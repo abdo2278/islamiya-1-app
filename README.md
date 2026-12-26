@@ -64,12 +64,15 @@ Islamiya1\
   launcher\                  main.mjs, lib\, pages\ (setup and status pages)
   runtime\node.exe           Node 22, so the PC installs nothing
   pgsql\                     PostgreSQL 17 binaries
-  tools\                     Add-Autostart.vbs, Remove-Autostart.vbs, Client-Shortcut.vbs
+  tools\                     Add-Autostart.vbs, Remove-Autostart.vbs
+  share\                     Client-Shortcut.vbs + the generated .url: the ONLY folder to share
+  CHECKSUMS.txt              sha256 of the app build, node.exe and the PostgreSQL binaries
   docs\                      START-HERE.html, AR-SETUP.md
   config\                    written on first run: ports, DB passwords, keys
   data\                      the PostgreSQL cluster
   logs\                      launcher.log, api.log, postgres.log
   client\Islamiya1.url       regenerated on every start with the host's address
+                             (also written into share\, and into the config's shareDir)
   var\                       uploads and nightly backups
 ```
 
@@ -108,10 +111,22 @@ tail) after five restarts in ten minutes instead of looping.
 - **Windows Firewall**: the first start asks whether to allow the program on the
   network. It must be allowed on private networks, or the other PCs cannot reach
   it. A non-admin account may not be able to create that rule; IT can.
-- **Shutdown**: `Stop-Islamiya1.vbs` stops the API and then PostgreSQL with
-  `pg_ctl stop -m fast`, which rolls back open transactions and leaves no
-  recovery pass for the next start. A power cut is still safe (PostgreSQL
-  recovers), it is just slower.
+- **Shutdown**: `Stop-Islamiya1.vbs` asks for the API's process tree to stop and
+  waits for it (forced after eight seconds), then stops PostgreSQL with
+  `pg_ctl stop -m fast`: open transactions roll back and the next start needs no
+  recovery pass. A power cut is still safe, just slower.
+- **A failed start is undone.** If any step throws, the launcher stops the API
+  and PostgreSQL if this run started it, so nothing is left holding a port or a
+  data folder, and the config stays so the next attempt reuses the same
+  credentials. The admin step is idempotent: if the account exists it gets the
+  password from the setup page, hashed by the app's own hasher.
+- **Nothing client-supplied is trusted.** The proxy deletes any incoming
+  `X-Forwarded-*` and sets them from the socket, so a PC on the LAN cannot choose
+  the address the login rate limit counts.
+- **`running` means the port is held.** The launcher reports the program as
+  running only after the web server's `listening` event.
+- **What goes on the share**: `share\` and nothing else. `config\` holds the
+  database passwords and the signing keys, and `data\` is the database.
 
 ## Status
 
