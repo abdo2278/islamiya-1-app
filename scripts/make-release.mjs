@@ -87,7 +87,17 @@ step('the app build', () => {
     for (const flag of ['--app-repo', '--build']) {
       const index = process.argv.indexOf(flag)
       if (index === -1) continue
-      forwarded.push(flag, ...(flag === '--build' ? [] : [process.argv[index + 1]]))
+      if (flag === '--build') {
+        forwarded.push(flag)
+        continue
+      }
+      const value = process.argv[index + 1]
+      if (value === undefined || value.startsWith('--')) {
+        console.error('--app-repo needs a value: the folder of the shaheen-cold-storage clone.')
+        console.error('Example: npm run make:release -- --app-repo ..\\shaheen-cold-storage')
+        process.exit(2)
+      }
+      forwarded.push(flag, value)
     }
     try {
       execFileSync(process.execPath, [join(ROOT, 'scripts', 'sync-app.mjs'), ...forwarded], { stdio: 'inherit' })

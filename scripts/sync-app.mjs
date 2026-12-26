@@ -27,7 +27,17 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
 function arg(name, fallback) {
   const index = process.argv.indexOf(`--${name}`)
-  return index === -1 ? fallback : process.argv[index + 1]
+  if (index === -1) return fallback
+  const value = process.argv[index + 1]
+  // `--app-repo` on its own, or followed by another flag, is a typo rather than
+  // a request to look somewhere else: say which flag needs what, instead of
+  // resolving an undefined path and then reporting the folder as missing.
+  if (value === undefined || value.startsWith('--')) {
+    console.error(`--${name} needs a value.`)
+    console.error('Example: npm run sync -- --app-repo ..\\shaheen-cold-storage')
+    process.exit(2)
+  }
+  return value
 }
 
 const appRepo = resolve(arg('app-repo', process.env.SHAHEEN_APP_REPO ?? join(ROOT, '..', 'shaheen-cold-storage')))

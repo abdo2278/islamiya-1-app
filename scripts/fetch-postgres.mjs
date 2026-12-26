@@ -40,7 +40,14 @@ const EXT = process.platform === 'win32' ? '.exe' : ''
 
 function arg(name, fallback) {
   const index = process.argv.indexOf(`--${name}`)
-  return index === -1 ? fallback : process.argv[index + 1]
+  if (index === -1) return fallback
+  const value = process.argv[index + 1]
+  if (value === undefined || value.startsWith('--')) {
+    console.error(`--${name} needs a value.`)
+    console.error(`Example: ${example}`)
+    process.exit(2)
+  }
+  return value
 }
 
 const from = arg('from', null)
