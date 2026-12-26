@@ -33,7 +33,7 @@ function arg(name, fallback) {
   const value = process.argv[index + 1]
   if (value === undefined || value.startsWith('--')) {
     console.error(`--${name} needs a value.`)
-    console.error(`Example: ${example}`)
+    console.error('Example: npm run fetch:node -- --version v22.24.0')
     process.exit(2)
   }
   return value

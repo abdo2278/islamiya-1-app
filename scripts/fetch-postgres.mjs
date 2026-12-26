@@ -44,7 +44,7 @@ function arg(name, fallback) {
   const value = process.argv[index + 1]
   if (value === undefined || value.startsWith('--')) {
     console.error(`--${name} needs a value.`)
-    console.error(`Example: ${example}`)
+    console.error('Example: npm run fetch:postgres -- --from F:\\pgsql')
     process.exit(2)
   }
   return value
