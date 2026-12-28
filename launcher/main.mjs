@@ -17,13 +17,26 @@
  * started again, and if it keeps dying the status page says so instead of the
  * workshop finding a blank screen.
  *
+ * Two rules the second copy of this program made necessary (a machine where the
+ * first start had failed, and every click after that opened a dead address):
+ *
+ *   - "already running" is a claim about two things, the status page and the app
+ *     itself. A status page that answers while the app does not is a failed
+ *     earlier run, not a running program: it is asked to stop and this run starts
+ *     normally. Holding the control port is the lock, and it is taken before
+ *     anything else is started;
+ *   - only the launcher that is responsible for PostgreSQL stops it. A start that
+ *     fails puts back what it started; a run that found a server another process
+ *     started leaves it alone. `Stop-Islamiya1.vbs` still stops the database,
+ *     because by then this process is the only launcher alive.
+ *
  * `Stop-Islamiya1.vbs` asks this process to stop, which stops the API and then
  * PostgreSQL with `-m fast`: open transactions roll back and the data files are
  * flushed, so the next start needs no recovery pass.
  */
 import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { appendFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -49,6 +62,7 @@ const PATHS = {
   root: ROOT,
   app: join(ROOT, 'app'),
   web: join(ROOT, 'app', 'dist-web'),
+  migrations: join(ROOT, 'app', 'dist', 'db', 'migrations'),
   data: join(ROOT, 'data'),
   logs: join(ROOT, 'logs'),
   run: join(ROOT, 'run'),
@@ -66,7 +80,11 @@ const state = {
   mode: 'starting', // starting | setup | working | running | stopping | error
   stateText: 'بيبدأ…',
   stateClass: 'wait',
+  // Which part of the start is running, or the one that failed. The status page
+  // prints it, so "the program did not start" becomes "this step did not finish".
+  step: '',
   error: null,
+  hint: '',
   appUrl: '',
   lanUrls: [],
   clientFile: '',
@@ -78,6 +96,79 @@ const state = {
   logFile: log.file,
   apiLogFile: PATHS.apiLog,
   controlPort: 0,
+  startedAt: new Date().toISOString(),
+}
+
+/**
+ * The steps of a start, each with what to do when it is the one that failed.
+ *
+ * A person looking at the status page has no terminal and no log reader: the
+ * label says where the start stopped, and the hint is one instruction, in the
+ * words a storekeeper would use, that has a chance of working.
+ */
+const STEP = {
+  package: {
+    label: 'التحقق من ملفات النسخة',
+    hint: 'فك ضغط النسخة من الأول في فولدر جديد، وشغّل Start-Islamiya1.vbs تاني. لو كررت نفس الرسالة، ابعت صورة الشاشة دي.',
+  },
+  cluster: {
+    label: 'إنشاء قاعدة البيانات',
+    hint: 'لو الجهاز ده جديد ومفيش أي بيانات عليه، امسح فولدر data وشغّل تاني. لو فيه بيانات متلمسش حاجة، وابعت صورة الشاشة دي مع ملف logs\\postgres.log.',
+  },
+  postgres: {
+    label: 'تشغيل قاعدة البيانات',
+    hint: 'اتأكد إن مفيش نسخة تانية من البرنامج شغالة على الجهاز، وبعدين دوس «إعادة تشغيل». لو كرر، ابعت صورة الشاشة دي مع ملف logs\\postgres.log.',
+  },
+  database: {
+    label: 'تجهيز مستخدمي قاعدة البيانات',
+    hint: 'دوس «إعادة تشغيل». لو كرر، ابعت صورة الشاشة دي مع ملف logs\\launcher.log.',
+  },
+  migrate: {
+    label: 'تحديث جداول قاعدة البيانات',
+    hint: 'دوس «إعادة تشغيل». لو كرر، ابعت صورة الشاشة دي مع ملف logs\\launcher.log: الرسالة فوق فيها اسم ملف التحديث اللي وقف.',
+  },
+  grants: {
+    label: 'ضبط صلاحيات قاعدة البيانات',
+    hint: 'دوس «إعادة تشغيل». لو كرر، ابعت صورة الشاشة دي مع ملف logs\\launcher.log.',
+  },
+  admin: {
+    label: 'إنشاء حساب الأدمن',
+    hint: 'دوس «إعادة تشغيل». لو كرر، ابعت صورة الشاشة دي مع ملف logs\\launcher.log.',
+  },
+  api: {
+    label: 'تشغيل البرنامج',
+    hint: 'افتح logs\\api.log وشوف آخر سطور. لو المنفذ مشغول ببرنامج تاني، اقفله من Task Manager ودوس «إعادة تشغيل».',
+  },
+  web: {
+    label: 'فتح البرنامج على الشبكة',
+    hint: 'المنفذ اللي البرنامج بيفتح عليه مشغول ببرنامج تاني: اقفله من Task Manager ودوس «إعادة تشغيل»، أو غيّر الرقم في config\\shaheen.json.',
+  },
+}
+
+/** A failure that knows which step it belongs to and what to do about it. */
+class StepError extends Error {
+  constructor(step, message, hint) {
+    super(message)
+    this.step = step
+    this.hint = hint
+  }
+}
+
+/**
+ * Runs one step of the start, and names it if it fails.
+ *
+ * Everything below throws plain errors with the program's own words in them
+ * (psql's, tsc's, the app's); this is what attaches the step and the advice, so
+ * the status page and the log say both.
+ */
+async function inStep(step, body) {
+  state.step = step.label
+  setState('working', `جاري ${step.label}…`)
+  try {
+    return await body()
+  } catch (error) {
+    throw error instanceof StepError ? error : new StepError(step.label, String(error.message ?? error), step.hint)
+  }
 }
 
 let config = null
@@ -85,22 +176,44 @@ let controlServer = null
 let webServer = null
 let apiChild = null
 let stopping = false
-/** True when this run started PostgreSQL, so a failed start can put it back. */
+/** True when this run launched PostgreSQL: a failed start puts it back. */
 let startedPostgres = false
+/**
+ * True when this run is the one answerable for PostgreSQL: it started it, or it
+ * took over a server left behind by an earlier launcher that is no longer alive.
+ * The Stop shortcut uses this; a failed start uses `startedPostgres`, so a server
+ * somebody else started is never stopped by a run that merely found it.
+ */
+let postgresOwned = false
 /** Off while a process is being stopped on purpose, so nothing respawns it. */
 let supervisionEnabled = true
 let restartingApi = false
 let apiRestarts = []
 
-function setState(mode, stateText, stateClass) {
+function setState(mode, stateText, stateClass = mode === 'running' ? 'ok' : mode === 'error' ? 'bad' : 'wait') {
   state.mode = mode
   state.stateText = stateText
   state.stateClass = stateClass
 }
 
-function fail(message) {
-  log.error(message)
-  state.error = message
+/**
+ * Reports a failed start where the person can see it.
+ *
+ * Nothing is closed here: while the app is down the status page is the only
+ * thing on the machine that can explain itself, so it stays up and its address is
+ * put in the browser. The launcher does not exit either — a launcher that exits
+ * on an error leaves a browser tab pointing at a page nobody serves.
+ */
+function fail(error) {
+  const step = error instanceof StepError ? error.step : STEP.package.label
+  const hint =
+    error instanceof StepError ? error.hint : 'ابعت صورة الشاشة دي مع ملف logs\\launcher.log، ودوس «إعادة تشغيل» بعد ما تتأكد إن مفيش نسخة تانية من البرنامج شغالة.'
+  state.step = step
+  state.hint = hint
+  state.error = error instanceof StepError ? error.message : String(error.message ?? error)
+  log.error(`stopped at: ${step}`)
+  log.error(state.error)
+  log.info(`what to do: ${hint}`)
   setState('error', 'واقف بسبب خطأ', 'bad')
   openBrowser(controlUrl())
 }
@@ -248,7 +361,7 @@ function superviseApi() {
   const now = Date.now()
   apiRestarts = apiRestarts.filter((time) => now - time < 10 * 60_000)
   if (apiRestarts.length >= 5) {
-    fail('البرنامج وقف خمس مرات ورا بعض. افتح السجل وشوف آخر سطور api.log.')
+    fail(new StepError(STEP.api.label, 'البرنامج وقف خمس مرات ورا بعض. افتح السجل وشوف آخر سطور api.log.', STEP.api.hint))
     return
   }
   apiRestarts.push(now)
@@ -260,7 +373,7 @@ function superviseApi() {
     try {
       startApi()
     } catch (error) {
-      fail(error.message)
+      fail(new StepError(STEP.api.label, error.message, STEP.api.hint))
     }
   }, 3000)
 }
@@ -273,7 +386,7 @@ async function restartApi() {
   restartingApi = false
   startApi()
   const up = await waitForUrl(`http://127.0.0.1:${config.app.apiPort}/health`, 60_000)
-  if (!up) fail('البرنامج مش بيرد بعد إعادة التشغيل. شوف api.log.')
+  if (!up) fail(new StepError(STEP.api.label, 'البرنامج مش بيرد بعد إعادة التشغيل. شوف api.log.', STEP.api.hint))
   else supervisionEnabled = true
 }
 
@@ -285,86 +398,119 @@ function ensureFolders() {
   }
 }
 
+function migrationFiles() {
+  try {
+    return readdirSync(PATHS.migrations).filter((name) => name.endsWith('.sql'))
+  } catch {
+    return []
+  }
+}
+
 function checkPackage() {
   const problems = []
   if (!binariesPresent(ROOT)) problems.push('مجلد pgsql\\bin ناقص (ملفات PostgreSQL)')
   if (!existsSync(join(PATHS.app, 'dist', 'server.js'))) problems.push('مجلد app\\dist ناقص (بناء السيرفر)')
   if (!existsSync(join(PATHS.web, 'index.html'))) problems.push('مجلد app\\dist-web ناقص (بناء الواجهة)')
+  // The migration runner reads .sql files beside itself, and tsc does not copy
+  // them: a release packed without them starts, gets as far as the tables, and
+  // dies on a scandir nobody can act on. Said here, where the step is named.
+  if (migrationFiles().length === 0) {
+    problems.push('مجلد app\\dist\\db\\migrations ناقص أو فاضي (ملفات تحديث قاعدة البيانات)')
+  }
   if (problems.length > 0) {
-    throw new Error('النسخة ناقصة ملفات:\n- ' + problems.join('\n- ') + '\n\nفك الضغط من الأول أو ابعت الصورة دي.')
+    throw new Error('النسخة ناقصة ملفات:\n- ' + problems.join('\n- '))
+  }
+  // Printing falls back to the machine's Arabic face without these, which is
+  // worth a line in the log but not a reason to refuse to start.
+  if (!existsSync(join(PATHS.app, 'web', 'public', 'fonts', 'cairo.css'))) {
+    log.warn('the Cairo faces are not in app\\web\\public\\fonts: permits and reports will print in the system Arabic face')
   }
 }
 
 async function boot() {
-  setState('working', 'جاري تشغيل قاعدة البيانات…', 'wait')
   state.error = null
+  state.hint = ''
   state.pgPort = config.database.port
   state.backupDir = config.backup.copyDir || join(ROOT, 'var', 'backups')
 
   try {
-    checkPackage()
+    await inStep(STEP.package, () => checkPackage())
 
-    await initCluster({
-      root: ROOT,
-      dataDir: PATHS.data,
-      password: config.database.superuserPassword,
-      logFile: PATHS.postgresLog,
-      log,
+    await inStep(STEP.cluster, () =>
+      initCluster({
+        root: ROOT,
+        dataDir: PATHS.data,
+        password: config.database.superuserPassword,
+        logFile: PATHS.postgresLog,
+        log,
+      }),
+    )
+
+    await inStep(STEP.postgres, async () => {
+      const result = await startCluster({
+        root: ROOT,
+        dataDir: PATHS.data,
+        port: config.database.port,
+        logFile: PATHS.postgresLog,
+        log,
+        // Recorded the moment this run decides to start a server, before pg_ctl
+        // is even asked: if anything below fails, the server it started has to be
+        // stopped again, whether or not pg_ctl ever said it started.
+        onStarted: () => {
+          startedPostgres = true
+          postgresOwned = true
+        },
+      })
+      // A server already running in this folder, with no other launcher alive to
+      // own it (this process holds the control port), is this installation's
+      // database left behind by an earlier launcher. Taking it over is what keeps
+      // Stop able to stop it; it is said out loud rather than assumed.
+      if (result === 'already-running') {
+        postgresOwned = true
+        log.info('postgres was already running and no other launcher owns it; this run takes it over')
+      }
     })
 
-    await startCluster({
-      root: ROOT,
-      dataDir: PATHS.data,
-      port: config.database.port,
-      logFile: PATHS.postgresLog,
-      log,
-      // Recorded the moment pg_ctl says the server started, before the readiness
-      // wait: if that wait fails, this run still owns a running server and has to
-      // stop it.
-      onStarted: () => {
-        startedPostgres = true
-      },
-    })
+    await inStep(STEP.database, () =>
+      ensureRolesAndDatabase({
+        root: ROOT,
+        port: config.database.port,
+        superuser: config.database.superuser,
+        superuserPassword: config.database.superuserPassword,
+        database: config.database.database,
+        ownerPassword: config.database.ownerPassword,
+        appPassword: config.database.appPassword,
+        logFile: log.file,
+        log,
+      }),
+    )
 
-    setState('working', 'جاري تجهيز قاعدة البيانات…', 'wait')
-    await ensureRolesAndDatabase({
-      root: ROOT,
-      port: config.database.port,
-      superuser: config.database.superuser,
-      superuserPassword: config.database.superuserPassword,
-      database: config.database.database,
-      ownerPassword: config.database.ownerPassword,
-      appPassword: config.database.appPassword,
-      logFile: log.file,
-      log,
-    })
-
-    setState('working', 'جاري تحديث الجداول…', 'wait')
-    await runAppScript('db/migrate.js')
-    await runAppScript('db/grants.js')
+    await inStep(STEP.migrate, () => runAppScript('db/migrate.js'))
+    await inStep(STEP.grants, () => runAppScript('db/grants.js'))
 
     if (config.admin !== undefined && config.admin.pending === true) {
-      setState('working', 'جاري إنشاء حساب الأدمن…', 'wait')
-      await createAdmin()
+      await inStep(STEP.admin, () => createAdmin())
     }
 
-    setState('working', 'جاري تشغيل البرنامج…', 'wait')
-    startApi()
-    const up = await waitForUrl(`http://127.0.0.1:${config.app.apiPort}/health`, 120_000)
-    if (!up) throw new Error('البرنامج مش بيرد على /health. شوف logs\\api.log.')
+    await inStep(STEP.api, async () => {
+      startApi()
+      const up = await waitForUrl(`http://127.0.0.1:${config.app.apiPort}/health`, 120_000)
+      if (!up) throw new Error('البرنامج مش بيرد على /health بعد دقيقتين. شوف logs\\api.log.')
+    })
 
-    await startWeb()
+    await inStep(STEP.web, () => startWeb())
 
     state.appUrl = `http://127.0.0.1:${config.app.port}/`
     state.lanUrls = lanAddresses().map((entry) => `http://${entry.address}:${config.app.port}/`)
     writeClientShortcut()
     // Up: from here a crash is a crash, and the supervisor puts the API back.
     supervisionEnabled = true
+    state.step = ''
     setState('running', 'شغال', 'ok')
     log.info(`ready: ${state.appUrl}  (network: ${state.lanUrls.join(', ') || 'none'})`)
   } catch (error) {
-    // Nothing half-started is left behind: no PostgreSQL this run started, no
-    // API, no port still held. The next attempt starts from a clean machine.
+    // Nothing half-started is left behind: no API, no port still held, and no
+    // PostgreSQL this run started. The next attempt starts from a clean machine.
     await teardown('the start failed')
     throw error
   }
@@ -373,9 +519,10 @@ async function boot() {
 /**
  * Undoes what this run started, in the order that leaves no orphan.
  *
- * Only what this run started: a PostgreSQL that was already running before the
+ * Only what this run started: a PostgreSQL that was already running before this
  * launcher came up belongs to whoever started it, and stopping it here would turn
- * a failed start into an outage.
+ * a failed start into an outage. (`startedPostgres`, not `postgresOwned`: the
+ * server this run took over is left for the Stop shortcut to end properly.)
  */
 async function teardown(reason) {
   log.warn(`tearing down what this run started (${reason})`)
@@ -399,6 +546,7 @@ async function teardown(reason) {
       log.warn(`postgres did not stop during teardown: ${error.message}`)
     }
     startedPostgres = false
+    postgresOwned = false
   }
 }
 
@@ -481,7 +629,7 @@ async function shutdown(reason) {
   if (stopping) return
   stopping = true
   supervisionEnabled = false
-  setState('stopping', 'جاري الإيقاف…', 'wait')
+  setState('stopping', 'جاري الإيقاف…')
   log.info(`stopping (${reason})`)
 
   await stopTree(apiChild, { log })
@@ -492,16 +640,196 @@ async function shutdown(reason) {
     await new Promise((resolve) => server.close(resolve))
   }
 
-  try {
-    await stopCluster({ root: ROOT, dataDir: PATHS.data, log })
-  } catch (error) {
-    log.warn(`postgres stop failed: ${error.message}`)
+  if (postgresOwned) {
+    try {
+      await stopCluster({ root: ROOT, dataDir: PATHS.data, log })
+    } catch (error) {
+      log.warn(`postgres stop failed: ${error.message}`)
+    }
+    postgresOwned = false
+  } else {
+    // Not this run's to stop: a database another process started is somebody
+    // else's, and stopping it is how a "Stop" becomes an outage for them.
+    log.info('postgres was started outside this launcher; leaving it running')
   }
 
   rmSync(controlPortPath(ROOT), { force: true })
   if (controlServer !== null) controlServer.close()
   log.info('stopped')
   process.exit(0)
+}
+
+// ------------------------------------------------------- one launcher per PC
+
+/** The port the last run wrote for the Stop shortcut, or null. */
+function readPortFile() {
+  try {
+    const port = Number(readFileSync(controlPortPath(ROOT), 'utf8').trim())
+    return Number.isInteger(port) && port > 0 && port < 65_536 ? port : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * What the launcher on a port says about itself, or that nothing is there.
+ *
+ * `/healthz` is new in this version, so an older launcher answers it with 404.
+ * That is still an answer: something is listening, and `mode: 'unknown'` says so
+ * without guessing what it is.
+ */
+async function probeControl(port) {
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/healthz`, { signal: AbortSignal.timeout(2500) })
+    if (!response.ok) return { answers: true, mode: 'unknown', appUrl: '' }
+    const body = await response.json().catch(() => ({}))
+    return { answers: true, mode: String(body.mode ?? 'unknown'), appUrl: String(body.appUrl ?? '') }
+  } catch {
+    return { answers: false, mode: null, appUrl: '' }
+  }
+}
+
+/** Whether the program itself answers on its own port. The other half of "running". */
+async function appAnswers(port) {
+  if (!Number.isInteger(port) || port <= 0) return false
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(3000) })
+    return response.ok
+  } catch {
+    return false
+  }
+}
+
+/** Asks a launcher that is not serving the app to stop, and waits for it to go. */
+async function askToStop(port) {
+  try {
+    await fetch(`http://127.0.0.1:${port}/stop`, { method: 'POST', signal: AbortSignal.timeout(5000) })
+  } catch {
+    // It went away on its own while we were asking.
+  }
+  const deadline = Date.now() + 20_000
+  while (Date.now() < deadline) {
+    const state = await probeControl(port)
+    if (!state.answers) return true
+    await new Promise((resolve) => setTimeout(resolve, 400))
+  }
+  return false
+}
+
+/**
+ * Decides whether this launcher may start, and takes the control port.
+ *
+ * Three answers, and only one of them starts anything:
+ *   - the status page answers and the app answers: it is running. Open it, leave;
+ *   - the status page answers and says it is busy: another click is already
+ *     starting this program. Open its page, leave — two servers on one data
+ *     folder is the one thing that must never happen;
+ *   - the status page answers and the app does not: an earlier start failed. It
+ *     is asked to stop (that is what clears its half-started pieces and its port
+ *     file), and this run starts from the normal path.
+ */
+async function claimControlPort() {
+  const candidates = []
+  for (const port of [config?.controlPort, readPortFile()]) {
+    if (Number.isInteger(port) && port > 0 && port < 65_536 && !candidates.includes(port)) candidates.push(port)
+  }
+
+  for (const port of candidates) {
+    const found = await probeControl(port)
+    if (!found.answers) {
+      // Nothing is listening: a port file left behind by a run that died is not a
+      // lock, and leaving it would send the Stop shortcut to a dead port.
+      if (readPortFile() === port) {
+        log.info(`removing the port file of a launcher that is no longer running (${port})`)
+        rmSync(controlPortPath(ROOT), { force: true })
+      }
+      continue
+    }
+
+    const appPort = config?.app?.port
+    if ((found.mode === 'running' || found.mode === 'unknown') && (await appAnswers(appPort))) {
+      log.info(`already running (status page on ${port}, app answering on ${appPort}); opening the app`)
+      openBrowser(`http://127.0.0.1:${appPort}/`)
+      return { started: false }
+    }
+
+    if (['starting', 'working', 'setup', 'stopping'].includes(found.mode)) {
+      log.info(`another launcher is ${found.mode} on ${port}; opening its status page instead of starting a second one`)
+      openBrowser(`http://127.0.0.1:${port}/status`)
+      return { started: false }
+    }
+
+    log.warn(`a launcher on ${port} is not serving the app (${found.mode ?? 'unknown'}); asking it to stop, then starting here`)
+    const gone = await askToStop(port)
+    if (!gone) log.warn(`the launcher on ${port} did not stop; its port will be left alone`)
+  }
+
+  return { started: true }
+}
+
+function statusServer() {
+  return createControlServer({
+    getState: () => ({
+      ...state,
+      logTail: log.tail(30),
+    }),
+    onSetup: async (data) => {
+      await applySetup(data)
+      // The settings are written before the first start, and they are kept if
+      // that start fails: the database passwords and the signing keys are in
+      // there, and a cluster that has already been created keeps them. Throwing
+      // the config away would leave a database nobody can open again.
+      try {
+        await boot()
+      } catch (error) {
+        fail(error)
+      }
+      return { next: '/status' }
+    },
+    onStop: (reason) => shutdown(reason),
+    // A restart from a running program only needs the API back. From an error it
+    // means "try the whole thing again": PostgreSQL, the migrations, the API.
+    onRestart: async () => {
+      if (state.mode === 'error') {
+        try {
+          await boot()
+        } catch (error) {
+          fail(error)
+        }
+        return
+      }
+      await restartApi()
+    },
+    log,
+  })
+}
+
+async function listenControl(server, port) {
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(port, '127.0.0.1', resolve)
+  })
+}
+
+/**
+ * Puts the status page up if it is not up.
+ *
+ * Called on the way out of a failure that happened before the control server
+ * existed. Without it, the one thing that can explain a failed start would be
+ * missing exactly when it is needed.
+ */
+async function ensureStatusPage() {
+  if (controlServer !== null) return
+  controlServer = statusServer()
+  try {
+    const port = await findFreePort(8791, '127.0.0.1')
+    await listenControl(controlServer, port)
+    state.controlPort = port
+    writeFileSync(controlPortPath(ROOT), String(port), 'utf8')
+    log.info(`control page on http://127.0.0.1:${port}/status`)
+  } catch (error) {
+    log.error(`could not put the status page up: ${error.message}`)
+  }
 }
 
 // ------------------------------------------------------------- first run setup
@@ -569,61 +897,37 @@ async function main() {
   config = readConfig(ROOT)
 
   // A second copy of the launcher (the user double-clicking while it already
-  // runs) only opens the app: two Postgres servers on one data folder is the one
-  // thing that must never happen.
-  if (config !== null && (await alreadyRunning(config))) {
-    log.info('already running; opening the app')
-    openBrowser(`http://127.0.0.1:${config.app.port}/`)
+  // runs) only opens the program — but only after the program has been asked, on
+  // both ports, whether it is really there.
+  const claim = await claimControlPort()
+  if (!claim.started) {
     process.exit(0)
   }
 
-  const controlPort =
-    config?.controlPort ?? (await findFreePort(8791, '127.0.0.1'))
+  controlServer = statusServer()
+  let controlPort = 0
+  for (let attempt = 0; attempt < 3 && controlPort === 0; attempt += 1) {
+    const candidate = await findFreePort(attempt === 0 ? (config?.controlPort ?? readPortFile() ?? 8791) : 8791 + attempt, '127.0.0.1')
+    try {
+      await listenControl(controlServer, candidate)
+      controlPort = candidate
+    } catch (error) {
+      if (attempt === 2) throw error
+      log.warn(`control port ${candidate} is taken (${error.message}); trying the next one`)
+    }
+  }
   state.controlPort = controlPort
-
-  controlServer = createControlServer({
-    getState: () => ({
-      ...state,
-      logTail: log.tail(30),
-    }),
-    onSetup: async (data) => {
-      await applySetup(data)
-      // The settings are written before the first start, and they are kept if
-      // that start fails: the database passwords and the signing keys are in
-      // there, and a cluster that has already been created keeps them. Throwing
-      // the config away would leave a database nobody can open again.
-      try {
-        await boot()
-      } catch (error) {
-        fail(error.message)
-      }
-      return { next: '/status' }
-    },
-    onStop: (reason) => shutdown(reason),
-    // A restart from a running program only needs the API back. From an error it
-    // means "try the whole thing again": PostgreSQL, the migrations, the API.
-    onRestart: async () => {
-      if (state.mode === 'error') {
-        try {
-          await boot()
-        } catch (error) {
-          fail(error.message)
-        }
-        return
-      }
-      await restartApi()
-    },
-    log,
-  })
-  await new Promise((resolve, reject) => {
-    controlServer.once('error', reject)
-    controlServer.listen(controlPort, '127.0.0.1', resolve)
-  })
   writeFileSync(controlPortPath(ROOT), String(controlPort), 'utf8')
   log.info(`control page on http://127.0.0.1:${controlPort}/status`)
+  // Kept in the config too, so the next run looks here first instead of searching
+  // from 8791 again.
+  if (config !== null && config.controlPort !== controlPort) {
+    config.controlPort = controlPort
+    writeConfig(ROOT, config)
+  }
 
   if (config === null) {
-    setState('setup', 'محتاج إعداد أول مرة', 'wait')
+    setState('setup', 'محتاج إعداد أول مرة')
     log.info('first run: opening the setup page')
     openBrowser(`http://127.0.0.1:${controlPort}/`)
     return // the setup handler takes it from here
@@ -632,23 +936,11 @@ async function main() {
   try {
     await boot()
   } catch (error) {
-    fail(error.message)
+    fail(error)
     return
   }
 
   if (!process.argv.includes('--quiet')) openBrowser(state.appUrl)
-}
-
-async function alreadyRunning(candidate) {
-  if (candidate.controlPort === undefined) return false
-  try {
-    const response = await fetch(`http://127.0.0.1:${candidate.controlPort}/status`, {
-      signal: AbortSignal.timeout(2000),
-    })
-    return response.ok
-  } catch {
-    return false
-  }
 }
 
 for (const signal of ['SIGINT', 'SIGTERM']) {
@@ -657,7 +949,10 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
   })
 }
 
-main().catch((error) => {
+main().catch(async (error) => {
   log.error(error.stack ?? error.message)
-  fail(error.message)
+  // The status page comes first: it is the only thing on this machine that can
+  // say what went wrong, and a failure here is exactly when it must exist.
+  await ensureStatusPage()
+  fail(error)
 })

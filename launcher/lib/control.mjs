@@ -64,6 +64,20 @@ export function createControlServer({ getState, onSetup, onStop, onRestart, log 
         return sendHtml(res, renderStatus(state))
       }
 
+      // What another copy of the launcher asks before it believes anything: the
+      // state, and whether this process is still the one holding the port. A
+      // browser tab is not evidence, and neither is a port file on its own.
+      if (req.method === 'GET' && url.pathname === '/healthz') {
+        return sendJson(res, 200, {
+          mode: state.mode ?? 'unknown',
+          step: state.step ?? '',
+          appUrl: state.appUrl ?? '',
+          controlPort: state.controlPort ?? 0,
+          pid: process.pid,
+          startedAt: state.startedAt ?? null,
+        })
+      }
+
       if (req.method === 'POST' && url.pathname === '/setup' && state.mode === 'setup') {
         if (!sameOrigin(req)) return sendJson(res, 403, { error: 'forbidden' })
         const data = JSON.parse(await readBody(req))
@@ -120,15 +134,34 @@ function escapeHtml(text) {
 
 function renderStatus(state) {
   const template = page('status.html')
+  const step = typeof state.step === 'string' ? state.step : ''
+  // The failed start says three things in one block: where it stopped, what the
+  // program said, and the one thing to do about it. A person with no terminal
+  // needs all three to act, and the hint is written for them, not for a developer.
   const errorBlock =
     state.error === null || state.error === undefined
       ? ''
-      : `<div class="error">${escapeHtml(state.error)}</div>`
+      : `<div class="error">${
+          step === '' ? '' : `<div class="step">الخطوة اللي وقفت عندها: ${escapeHtml(step)}</div>`
+        }<div class="message">${escapeHtml(state.error)}</div>${
+          typeof state.hint === 'string' && state.hint !== ''
+            ? `<div class="advice">اعمل إيه: ${escapeHtml(state.hint)}</div>`
+            : ''
+        }</div>`
+
+  // Nothing to open while the program is down: a button that goes nowhere is
+  // worse than no button.
+  const appButton =
+    typeof state.appUrl === 'string' && state.appUrl !== ''
+      ? `<a class="btn primary" href="${escapeHtml(state.appUrl)}" target="_blank">افتح البرنامج</a>`
+      : ''
 
   return template
     .replaceAll('{{STATE_CLASS}}', state.stateClass)
     .replaceAll('{{STATE_TEXT}}', escapeHtml(state.stateText))
     .replaceAll('{{ERROR_BLOCK}}', errorBlock)
+    .replaceAll('{{APP_BUTTON}}', appButton)
+    .replaceAll('{{STEP_TEXT}}', escapeHtml(step === '' ? '—' : step))
     .replaceAll('{{APP_URL}}', escapeHtml(state.appUrl))
     .replaceAll('{{LAN_URLS}}', escapeHtml(state.lanUrls.join('   ') || 'مفيش شبكة'))
     .replaceAll('{{CLIENT_FILE}}', escapeHtml(state.clientFile))

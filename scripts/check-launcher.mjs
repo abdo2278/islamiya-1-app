@@ -100,17 +100,22 @@ console.log('control server')
 {
   let mode = 'setup'
   let setupData = null
+  let failure = null
   const port = await findFreePort(3923, '127.0.0.1')
   const control = createControlServer({
     getState: () => ({
       ...(mode === 'setup'
         ? { mode: 'setup' }
         : {
-            mode: 'running',
-            stateClass: 'ok',
-            stateText: 'شغال',
-            error: null,
-            appUrl: 'http://127.0.0.1:8080/',
+            mode,
+            stateClass: mode === 'error' ? 'bad' : 'ok',
+            stateText: mode === 'error' ? 'واقف بسبب خطأ' : 'شغال',
+            step: failure?.step ?? '',
+            error: failure?.error ?? null,
+            hint: failure?.hint ?? '',
+            appUrl: mode === 'error' ? '' : 'http://127.0.0.1:8080/',
+            controlPort: port,
+            startedAt: new Date().toISOString(),
             lanUrls: ['http://192.168.1.5:8080/'],
             clientFile: 'C:\\Islamiya1\\client\\Islamiya1.url',
             pgPort: 5433,
@@ -169,6 +174,27 @@ console.log('control server')
   check('the status page renders', status.includes('شغال'))
   check('no placeholder is left on the status page', !status.includes('{{'))
   check('the status page shows the network address', status.includes('192.168.1.5'))
+
+  // What another copy of the launcher asks before it believes anything.
+  const health = await (await fetch(`${controlBase}/healthz`)).json()
+  check('/healthz says what this launcher is doing', health.mode === 'running' && health.pid === process.pid)
+  check('/healthz says whether the app is up', health.appUrl === 'http://127.0.0.1:8080/')
+
+  // The failure the Windows PC produced: the page has to name the step and the
+  // one thing to do, and it must not offer a link to a program that is down.
+  mode = 'error'
+  failure = {
+    step: 'تشغيل قاعدة البيانات',
+    error: 'postgres did not accept a connection on 127.0.0.1:5433',
+    hint: 'اتأكد إن مفيش نسخة تانية من البرنامج شغالة، وبعدين دوس «إعادة تشغيل».',
+  }
+  const failedPage = await (await fetch(`${controlBase}/status`)).text()
+  check('a failed start names the step', failedPage.includes('تشغيل قاعدة البيانات'))
+  check('a failed start says what to do', failedPage.includes('اعمل إيه'))
+  check('a failed start has no link to a program that is down', !failedPage.includes('افتح البرنامج'))
+  check('a failed start leaves no placeholder', !failedPage.includes('{{'))
+  mode = 'running'
+  failure = null
 
   const foreign = await fetch(`${controlBase}/stop`, {
     method: 'POST',

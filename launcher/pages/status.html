@@ -14,6 +14,9 @@
   .pill.wait { background: #fff5e0; color: #7a5200; }
   .pill.bad { background: #fdecec; color: #8a1c1c; }
   .error { background: #fdecec; border: 1px solid #f3c2c2; color: #8a1c1c; padding: 13px 15px; border-radius: 10px; margin-bottom: 18px; white-space: pre-line; line-height: 1.7; }
+  .error .step { font-weight: 700; margin-bottom: 8px; }
+  .error .message { white-space: pre-line; }
+  .error .advice { margin-top: 10px; padding-top: 10px; border-top: 1px dashed #f3c2c2; }
   .actions { display: flex; gap: 10px; flex-wrap: wrap; margin: 18px 0 22px; }
   a.btn, button.btn { padding: 11px 18px; border-radius: 10px; border: 1px solid #c9d3db; background: #fff; color: #0a2233; font: inherit; font-weight: 700; cursor: pointer; text-decoration: none; }
   a.primary { background: #c9a227; border-color: #c9a227; }
@@ -34,12 +37,13 @@
   {{ERROR_BLOCK}}
 
   <div class="actions">
-    <a class="btn primary" href="{{APP_URL}}" target="_blank">افتح البرنامج</a>
+    {{APP_BUTTON}}
     <button class="btn" onclick="post('/restart')">إعادة تشغيل</button>
     <button class="btn" onclick="post('/stop')">إيقاف</button>
   </div>
 
   <table>
+    <tr><td class="k">الخطوة الحالية</td><td class="v">{{STEP_TEXT}}</td></tr>
     <tr><td class="k">عنوان البرنامج على الجهاز ده</td><td class="v">{{APP_URL}}</td></tr>
     <tr><td class="k">العنوان للأجهزة التانية على الشبكة</td><td class="v">{{LAN_URLS}}</td></tr>
     <tr><td class="k">ملف الاختصار الجاهز للأجهزة التانية</td><td class="v">{{CLIENT_FILE}}</td></tr>
@@ -53,7 +57,8 @@
   <pre>{{LOG_TAIL}}</pre>
   <p class="hint">
     لو حصل خطأ: صوّر الشاشة دي وابعتها. السجل الكامل في <span dir="ltr">{{LOG_FILE}}</span> و
-    <span dir="ltr">{{API_LOG_FILE}}</span>.
+    <span dir="ltr">{{API_LOG_FILE}}</span>. سيب الصفحة دي مفتوحة — دي اللي بتقول البرنامج واقف عند إيه،
+    وزرار «إعادة تشغيل» بيعيد المحاولة من الأول.
   </p>
 </div>
 

@@ -16,11 +16,30 @@ import { appendFileSync, readFileSync, readdirSync } from 'node:fs'
 /**
  * @param {string} exe
  * @param {string[]} args
- * @param {{cwd?: string, env?: NodeJS.ProcessEnv, logFile?: string, timeoutMs?: number}} options
- * @returns {Promise<{code: number|null, output: string}>}
+ * @param {{
+ *   cwd?: string,
+ *   env?: NodeJS.ProcessEnv,
+ *   logFile?: string,
+ *   timeoutMs?: number,
+ *   waitFor?: 'close'|'exit',
+ *   onTimeout?: 'reject'|'resolve',
+ * }} options
+ * @returns {Promise<{code: number|null, output: string, timedOut?: boolean}>}
+ *
+ * `waitFor: 'exit'` is for a program that starts something else and lets it
+ * inherit its output handles. `pg_ctl start` is exactly that on Windows: it
+ * hands its console handles to `postgres.exe`, so the pipes stay open after
+ * pg_ctl itself is gone and a wait for `close` never ends — which is how a
+ * launcher came to call a server that was already up a 120-second failure. The
+ * process's own exit is the thing to wait for there; whether the server it
+ * started is up is a question for the server, not for pg_ctl's pipes.
+ *
+ * `onTimeout: 'resolve'` returns `{code: null, timedOut: true}` and leaves the
+ * program alone. Killing a program that may be in the middle of starting a
+ * database is worse than going on to ask the database whether it is there.
  */
 export function run(exe, args, options = {}) {
-  const { cwd, env, logFile, timeoutMs = 300_000 } = options
+  const { cwd, env, logFile, timeoutMs = 300_000, waitFor = 'close', onTimeout = 'reject' } = options
   return new Promise((resolve, reject) => {
     const child = spawn(exe, args, {
       cwd,
@@ -30,6 +49,7 @@ export function run(exe, args, options = {}) {
     })
 
     let output = ''
+    let settled = false
     const collect = (chunk) => {
       const text = chunk.toString()
       output += text
@@ -44,19 +64,29 @@ export function run(exe, args, options = {}) {
     child.stdout.on('data', collect)
     child.stderr.on('data', collect)
 
+    const settle = (fn, value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      fn(value)
+    }
+
     const timer = setTimeout(() => {
+      if (onTimeout === 'resolve') {
+        settle(resolve, { code: null, output, timedOut: true })
+        return
+      }
       child.kill()
-      reject(new Error(`${exe} did not finish within ${Math.round(timeoutMs / 1000)}s`))
+      settle(reject, new Error(`${exe} did not finish within ${Math.round(timeoutMs / 1000)}s`))
     }, timeoutMs)
 
-    child.on('error', (error) => {
-      clearTimeout(timer)
-      reject(error)
+    child.on('error', (error) => settle(reject, error))
+    // `exit` fires when the process itself is gone; `close` only once every
+    // stream it shared is closed too.
+    child.on('exit', (code) => {
+      if (waitFor === 'exit') settle(resolve, { code, output })
     })
-    child.on('close', (code) => {
-      clearTimeout(timer)
-      resolve({ code, output })
-    })
+    child.on('close', (code) => settle(resolve, { code, output }))
   })
 }
 

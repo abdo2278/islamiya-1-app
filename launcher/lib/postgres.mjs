@@ -11,7 +11,7 @@
  * postgresql.conf that somebody might edit: one place decides the port, and that
  * place is the config file the first run wrote.
  */
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { run, tailOf } from './proc.mjs'
@@ -85,39 +85,96 @@ export async function clusterRunning({ root, dataDir }) {
   return result.code === 0
 }
 
-/** Starts the cluster and waits until it accepts connections. */
+/**
+ * Starts the cluster, or says that it was already running.
+ *
+ * The two halves are deliberately separate. `pg_ctl start` is a launcher: it
+ * starts the server and reports what happened, and on Windows it hands its own
+ * console handles to `postgres.exe`. A wait for pg_ctl's output to close then
+ * never ends even though pg_ctl is gone and the server is answering — the old
+ * code turned that into "pg_ctl.exe did not finish within 120s" and tore down a
+ * database that had in fact started. So pg_ctl's exit is read as a hint, and the
+ * question that decides anything is asked of the server itself: does it accept a
+ * connection on the port this install chose?
+ *
+ * @returns {Promise<'started'|'already-running'>} what this run is responsible for
+ */
 export async function startCluster({ root, dataDir, port, logFile, log, onStarted }) {
-  const { pgCtl, pgIsReady } = pgBinaries(root)
+  const { pgCtl } = pgBinaries(root)
 
   if (await clusterRunning({ root, dataDir })) {
     log.info('postgres already running')
-    return false
+    return 'already-running'
   }
 
   log.info(`starting postgres on 127.0.0.1:${port}`)
-  const started = await run(
-    pgCtl,
-    ['start', '-D', dataDir, '-l', logFile, '-w', '-t', '60', '-o', startOptions(port)],
-    { logFile, timeoutMs: 120_000 },
-  )
-  if (started.code !== 0) {
-    throw new Error(`postgres did not start:\n${tailOf(started.output)}`)
-  }
-  // Told here, not when the readiness check passes: from this moment a server is
-  // running that this run started, and a failure in the wait below must still
-  // stop it. Otherwise a launcher that gave up would leave PostgreSQL holding
-  // the data folder and the port.
+  // Told before pg_ctl is even asked, not after it exits: from this moment a
+  // server may exist because of this run, and a failure anywhere below has to
+  // leave the machine as it was found. The launcher is the only live one when it
+  // gets here (its control port is the lock), so nobody else owns that server.
   onStarted?.()
 
-  for (let attempt = 0; attempt < 60; attempt += 1) {
-    const ready = await run(pgIsReady, ['-h', '127.0.0.1', '-p', String(port)], { timeoutMs: 10_000 })
-    if (ready.code === 0) {
-      log.info('postgres is accepting connections')
-      return true
+  const launched = await run(
+    pgCtl,
+    ['start', '-D', dataDir, '-l', logFile, '-w', '-t', '60', '-o', startOptions(port)],
+    { logFile, timeoutMs: 90_000, waitFor: 'exit', onTimeout: 'resolve' },
+  )
+  if (launched.timedOut) {
+    log.warn('pg_ctl did not exit; asking the server on the port instead of waiting for it')
+  } else if (launched.code !== 0) {
+    // Not fatal on its own: pg_ctl also reports a failure when the server came up
+    // but the wait it does internally went wrong. The server decides below.
+    log.warn(`pg_ctl start returned ${launched.code}: ${tailOf(launched.output, 5)}`)
+  }
+
+  if (await waitForServer({ root, port, log })) return 'started'
+
+  throw new Error(
+    'postgres did not accept a connection on 127.0.0.1:' +
+      port +
+      '\n' +
+      (launched.timedOut
+        ? 'pg_ctl start never exited.\n'
+        : `pg_ctl start returned ${launched.code}:\n${tailOf(launched.output, 8)}\n`) +
+      `last lines of ${logFile}:\n${logTail(logFile, 10)}`,
+  )
+}
+
+/**
+ * Whether the server on the port accepts a connection yet.
+ *
+ * Asked of the server every half second until it answers or the wait runs out.
+ * This is the readiness signal; nothing else is.
+ *
+ * `ISLAMIYA_PG_READY_MS` shortens the wait for the failure-path test, so a case
+ * that is meant to fail does not spend two minutes doing it. Nothing in a
+ * release sets it.
+ */
+async function waitForServer({ root, port, log, timeoutMs = Number(process.env.ISLAMIYA_PG_READY_MS ?? 120_000) }) {
+  const { pgIsReady } = pgBinaries(root)
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    try {
+      const ready = await run(pgIsReady, ['-h', '127.0.0.1', '-p', String(port), '-q'], { timeoutMs: 10_000 })
+      if (ready.code === 0) {
+        log.info('postgres is accepting connections')
+        return true
+      }
+    } catch {
+      // A readiness check that could not run is the same as one that said no.
     }
     await new Promise((resolve) => setTimeout(resolve, 500))
   }
-  throw new Error('postgres started but never accepted a connection')
+  return false
+}
+
+/** The last lines of a file, for an error message. Empty when it cannot be read. */
+function logTail(file, lines) {
+  try {
+    return readFileSync(file, 'utf8').trim().split('\n').slice(-lines).join('\n')
+  } catch {
+    return '(the log could not be read)'
+  }
 }
 
 /**

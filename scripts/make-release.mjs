@@ -111,6 +111,24 @@ step('the app build', () => {
   }
   requireFile(join(ROOT, 'app', 'dist', 'server.js'), 'Run `npm run sync` in this repo.')
   requireFile(join(ROOT, 'app', 'dist-web', 'index.html'), 'Run `npm run build:web` in the app repo, then `npm run sync`.')
+
+  // What the app reads off disk but does not compile. `tsc` leaves .sql files and
+  // fonts behind, so a release built without them starts, gets as far as the
+  // tables, and fails on `scandir app\dist\db\migrations` — which is a failure
+  // nobody can do anything with on the PC it happens on. Refused here instead.
+  const migrations = existsSync(join(ROOT, 'app', 'dist', 'db', 'migrations'))
+    ? readdirSync(join(ROOT, 'app', 'dist', 'db', 'migrations')).filter((name) => name.endsWith('.sql')).length
+    : 0
+  if (migrations === 0) {
+    console.error('app/dist/db/migrations is missing or empty: the migration runner reads it at start-up.')
+    console.error('Run `npm run sync` (it copies src/db/migrations/*.sql from the app repo), then this again.')
+    process.exit(1)
+  }
+  requireFile(
+    join(ROOT, 'app', 'web', 'public', 'fonts', 'cairo.css'),
+    'Run `npm run sync` (it copies web/public/fonts from the app repo): without it permits and reports print in the system Arabic face.',
+  )
+  console.log(`runtime files: ${migrations} migrations, Cairo faces present`)
 })
 
 step('the Node runtime', () => {
@@ -299,6 +317,9 @@ step('assembling release/Islamiya1', () => {
       uncommittedChanges: appBuild.uncommittedChanges,
       copiedAt: appBuild.copiedAt,
       dependenciesDeclared: appBuild.dependenciesDeclared ?? null,
+      // The files read off disk rather than compiled: the migrations and the
+      // print fonts. Counted here, so a release that lost them says so itself.
+      runtimeAssets: appBuild.runtimeAssets ?? null,
       packagesInstalled: existsSync(join(TARGET, 'app', 'node_modules'))
         ? readdirSync(join(TARGET, 'app', 'node_modules')).filter((name) => !name.startsWith('.')).length
         : 0,
@@ -348,6 +369,26 @@ step('the release has its production modules', () => {
     }
   }
   console.log(`release/Islamiya1/app/node_modules: ${installed} packages, with fastify, pg and argon2 present`)
+})
+
+step('the release has the files the app reads off disk', () => {
+  // Checked on the copy, not on app/: what ships is what matters, and the two can
+  // differ the moment somebody assembles a release from an older app/ folder.
+  const shipped = join(TARGET, 'app', 'dist', 'db', 'migrations')
+  const migrations = existsSync(shipped) ? readdirSync(shipped).filter((name) => name.endsWith('.sql')).length : 0
+  if (migrations === 0) {
+    console.error('release/Islamiya1/app/dist/db/migrations is missing or empty.')
+    console.error('The first start would stop at "تحديث الجداول" with ENOENT scandir. Run `npm run sync`, then this again.')
+    process.exit(1)
+  }
+  const fonts = join(TARGET, 'app', 'web', 'public', 'fonts')
+  const faces = existsSync(fonts) ? readdirSync(fonts).filter((name) => name.endsWith('.woff2')).length : 0
+  if (faces === 0) {
+    console.error('release/Islamiya1/app/web/public/fonts has no Cairo faces: printing would fall back to the system font.')
+    console.error('Run `npm run sync`, then this again.')
+    process.exit(1)
+  }
+  console.log(`release/Islamiya1: ${migrations} migrations, ${faces} font files`)
 })
 
 step('what was copied is what was pinned', () => {

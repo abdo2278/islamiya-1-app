@@ -15,7 +15,16 @@
  *      tearing the start down;
  *   c. stopping a process takes its children with it, not just the parent.
  *
- *   node scripts/check-boot.mjs            (all three)
+ * And four that come from the first Windows PC (December 28):
+ *
+ *   f. a pg_ctl that exits while its output is still held open — the Windows
+ *      pipe behaviour — does not make the launcher call a live server a failure;
+ *   g. a status page left answering by a failed run is not taken for "already
+ *      running": it is asked to stop and the normal start happens;
+ *   h. a launcher that found PostgreSQL already running does not stop it;
+ *   i. a failed start says which step failed and what to do, and keeps its page.
+ *
+ *   node scripts/check-boot.mjs            (all of them)
  *   node scripts/check-boot.mjs --case c
  */
 import { execFileSync, spawn } from 'node:child_process'
@@ -60,8 +69,14 @@ function makeRoot(env) {
     'pg_ctl',
     [
       'case "$1" in',
-      '  status) echo status >> "$CALLS"; exit 3 ;;',
-      '  start) echo pg-start >> "$CALLS"; exit 0 ;;',
+      `  status) echo status >> "$CALLS"; exit ${env.pgStatusExit ?? 3} ;;`,
+      // `start` normally exits at once. `pgStartHoldsPipes` reproduces what
+      // pg_ctl does on Windows: the server it starts inherits its output, so the
+      // parent is gone but the pipe stays open. A launcher that waits for the
+      // pipe hangs for its whole timeout; one that waits for the process does not.
+      env.pgStartHoldsPipes
+        ? '  start) echo pg-start >> "$CALLS"; ( sleep 30 ) & exit 0 ;;'
+        : '  start) echo pg-start >> "$CALLS"; exit 0 ;;',
       '  stop) echo pg-stop >> "$CALLS"; exit 0 ;;',
       'esac',
       'exit 0',
@@ -71,6 +86,12 @@ function makeRoot(env) {
   script('psql', 'echo psql >> "$CALLS"\nexit 0')
 
   mkdirSync(join(root, 'app', 'dist', 'db'), { recursive: true })
+  // What `npm run sync` carries over from the app repo: the migration runner
+  // reads these beside itself, and the launcher refuses a package without them.
+  mkdirSync(join(root, 'app', 'dist', 'db', 'migrations'), { recursive: true })
+  writeFileSync(join(root, 'app', 'dist', 'db', 'migrations', '001_test.sql'), 'select 1;\n')
+  mkdirSync(join(root, 'app', 'web', 'public', 'fonts'), { recursive: true })
+  writeFileSync(join(root, 'app', 'web', 'public', 'fonts', 'cairo.css'), '/* stand-in */\n')
   mkdirSync(join(root, 'app', 'dist-web'), { recursive: true })
   writeFileSync(join(root, 'app', 'dist-web', 'index.html'), '<html></html>')
   writeFileSync(join(root, 'app', 'package.json'), '{"name":"fake","version":"0.0.0","type":"module"}')
@@ -109,6 +130,12 @@ createServer((req, res) => {
   }
 
   mkdirSync(join(root, 'config'), { recursive: true })
+  if (env.portFile === true) {
+    // What a run that died leaves behind: the Stop shortcut's pointer to a port
+    // nobody is listening on any more.
+    mkdirSync(join(root, 'run'), { recursive: true })
+    writeFileSync(join(root, 'run', 'control.port'), String(env.controlPort))
+  }
   writeFileSync(
     join(root, 'config', 'shaheen.json'),
     JSON.stringify(
@@ -196,6 +223,8 @@ async function runBootCase({ label, env, expect, timeoutMs }) {
 }
 
 if (caseArg === 'all' || caseArg === 'a') {
+  // A case that is meant to fail should not spend two minutes failing.
+  process.env.ISLAMIYA_PG_READY_MS = '4000'
   await runBootCase({
     label: 'a. PostgreSQL started, readiness never passes',
     env: { pgReadyExit: 1, ...(await ports()) },
@@ -204,7 +233,8 @@ if (caseArg === 'all' || caseArg === 'a') {
       check('pg_ctl start was called', called.includes('pg-start'))
       check('the readiness check ran', called.includes('pg-isready'))
       check('teardown stopped the PostgreSQL this run started', called.includes('pg-stop'), `calls: ${called.join(', ')}`)
-      check('the log says why', log.includes('postgres started but never accepted a connection'))
+      check('the log says which step failed', log.includes('stopped at: تشغيل قاعدة البيانات'))
+      check('the log says the server never accepted a connection', log.includes('did not accept a connection'))
     },
   })
 }
@@ -399,6 +429,167 @@ if (caseArg === 'all' || caseArg === 'e') {
   } finally {
     await fetch(`http://127.0.0.1:${env.controlPort}/stop`, { method: 'POST' }).catch(() => {})
     await sleep(1500)
+    child.kill()
+    await waitExit(child, 8000)
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+// ---------------------------------------------------- the first Windows PC
+
+if (caseArg === 'all' || caseArg === 'f') {
+  console.log('\nf. pg_ctl start leaves its output open (what it does on Windows)')
+  const env = await ports()
+  const { root, calls } = makeRoot({ ...env, pgStartHoldsPipes: true, pgReadyExit: 0 })
+  const child = spawn(process.execPath, [join(root, 'launcher', 'main.mjs'), '--quiet'], {
+    env: { ...process.env, CALLS_FILE: calls },
+    stdio: 'ignore',
+  })
+  try {
+    const up = await waitForStatus(env.controlPort, 'شغال', 40_000)
+    check('the launcher comes up while pg_ctl output is still held open', up)
+    const log = readFileSync(join(root, 'logs', 'launcher.log'), 'utf8')
+    check('readiness was asked of the server', log.includes('postgres is accepting connections'))
+    check('pg_ctl was never called a timeout', !log.includes('did not finish within'))
+    const app = await fetch(`http://127.0.0.1:${env.appPort}/`).then((r) => r.ok).catch(() => false)
+    check('the app is serving', app)
+  } finally {
+    await fetch(`http://127.0.0.1:${env.controlPort}/stop`, { method: 'POST' }).catch(() => {})
+    await sleep(1500)
+    child.kill()
+    await waitExit(child, 8000)
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+if (caseArg === 'all' || caseArg === 'g') {
+  console.log('\ng. a status page left behind by a failed run is not "already running"')
+  const env = await ports()
+  const { root, calls } = makeRoot({ ...env, portFile: true, pgReadyExit: 0 })
+
+  // The earlier run: a launcher that is still alive in its error state, holding
+  // the control port and its port file, and serving no app at all. That is what
+  // made every later click open a dead address.
+  const stale = spawn(
+    process.execPath,
+    [
+      '--input-type=module',
+      '--eval',
+      `
+      import { createServer } from 'node:http'
+      import { appendFileSync } from 'node:fs'
+      const server = createServer((req, res) => {
+        if (req.url === '/healthz') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ mode: 'error', step: 'تشغيل قاعدة البيانات', appUrl: '', controlPort: Number(process.env.STALE_PORT), pid: process.pid }))
+          return
+        }
+        if (req.url === '/stop') {
+          appendFileSync(process.env.CALLS_FILE, 'stale-stop\\n')
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end('{"ok":true}')
+          setTimeout(() => process.exit(0), 300)
+          return
+        }
+        res.writeHead(200, { 'content-type': 'text/html' })
+        res.end('<html>status</html>')
+      })
+      server.listen(Number(process.env.STALE_PORT), '127.0.0.1')
+      `,
+    ],
+    { env: { ...process.env, STALE_PORT: String(env.controlPort), CALLS_FILE: calls }, stdio: 'ignore' },
+  )
+
+  let staleUp = false
+  for (let attempt = 0; attempt < 40 && !staleUp; attempt += 1) {
+    staleUp = await fetch(`http://127.0.0.1:${env.controlPort}/healthz`)
+      .then((response) => response.ok)
+      .catch(() => false)
+    if (!staleUp) await sleep(150)
+  }
+  check('the failed run is answering on the control port', staleUp)
+
+  const child = spawn(process.execPath, [join(root, 'launcher', 'main.mjs'), '--quiet'], {
+    env: { ...process.env, CALLS_FILE: calls },
+    stdio: 'ignore',
+  })
+  try {
+    const up = await waitForStatus(env.controlPort, 'شغال', 40_000)
+    check('the launcher starts normally instead of believing it is running', up)
+    const log = readFileSync(join(root, 'logs', 'launcher.log'), 'utf8')
+    check('it did not report "already running"', !log.includes('already running'))
+    check('it asked the failed launcher to stop', readFileSync(calls, 'utf8').includes('stale-stop'))
+    check('it started PostgreSQL itself', readFileSync(calls, 'utf8').includes('pg-start'))
+    const app = await fetch(`http://127.0.0.1:${env.appPort}/`).then((r) => r.ok).catch(() => false)
+    check('the app is serving', app)
+  } finally {
+    await fetch(`http://127.0.0.1:${env.controlPort}/stop`, { method: 'POST' }).catch(() => {})
+    await sleep(1500)
+    child.kill()
+    await waitExit(child, 8000)
+    stale.kill()
+    await waitExit(stale, 4000)
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+if (caseArg === 'all' || caseArg === 'h') {
+  console.log('\nh. PostgreSQL found already running is taken over, and Stop ends it')
+  const env = await ports()
+  const { root, calls } = makeRoot({ ...env, pgStatusExit: 0, pgReadyExit: 0 })
+  const child = spawn(process.execPath, [join(root, 'launcher', 'main.mjs'), '--quiet'], {
+    env: { ...process.env, CALLS_FILE: calls },
+    stdio: 'ignore',
+  })
+  try {
+    const up = await waitForStatus(env.controlPort, 'شغال', 30_000)
+    check('the program comes up', up)
+    const log = readFileSync(join(root, 'logs', 'launcher.log'), 'utf8')
+    check('the log says postgres was already running', log.includes('postgres already running'))
+    check('the log says this run takes it over', log.includes('takes it over'))
+    check('it did not start a second server', !readFileSync(calls, 'utf8').includes('pg-start'))
+
+    await fetch(`http://127.0.0.1:${env.controlPort}/stop`, { method: 'POST' }).catch(() => {})
+    await sleep(3000)
+    const called = readFileSync(calls, 'utf8')
+    check('Stop ends the database this installation owns', called.includes('pg-stop'), `calls: ${called.split('\n').filter(Boolean).join(', ')}`)
+    const afterStop = readFileSync(join(root, 'logs', 'launcher.log'), 'utf8')
+    check('the launcher stopped cleanly', afterStop.includes('stopped'))
+  } finally {
+    child.kill()
+    await waitExit(child, 8000)
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+if (caseArg === 'all' || caseArg === 'i') {
+  console.log('\ni. a failed start names the step, says what to do, and keeps its page')
+  process.env.ISLAMIYA_PG_READY_MS = '4000'
+  const env = await ports()
+  const { root, calls } = makeRoot({ ...env, pgReadyExit: 1 })
+  const child = spawn(process.execPath, [join(root, 'launcher', 'main.mjs'), '--quiet'], {
+    env: { ...process.env, CALLS_FILE: calls },
+    stdio: 'ignore',
+  })
+  try {
+    const failed = await waitForStatus(env.controlPort, 'واقف بسبب خطأ', 40_000)
+    check('the status page reports the failure', failed)
+    const page = await (await fetch(`http://127.0.0.1:${env.controlPort}/status`)).text()
+    check('the page names the step that failed', page.includes('تشغيل قاعدة البيانات'))
+    check('the page says what to do, in Arabic', page.includes('اعمل إيه') && page.includes('إعادة تشغيل'))
+    check('the page offers no dead link to the app', !page.includes('افتح البرنامج'))
+    check('no placeholder is left on the page', !page.includes('{{'))
+
+    // The page is the only thing on the machine that can explain itself: it has
+    // to still be there once the failure has settled.
+    await sleep(3000)
+    const still = await fetch(`http://127.0.0.1:${env.controlPort}/status`).then((r) => r.ok).catch(() => false)
+    check('the status page is still being served after the failure', still)
+
+    const log = readFileSync(join(root, 'logs', 'launcher.log'), 'utf8')
+    check('the log names the step', log.includes('stopped at: تشغيل قاعدة البيانات'))
+    check('the log says what to do', log.includes('what to do:'))
+  } finally {
     child.kill()
     await waitExit(child, 8000)
     rmSync(root, { recursive: true, force: true })
